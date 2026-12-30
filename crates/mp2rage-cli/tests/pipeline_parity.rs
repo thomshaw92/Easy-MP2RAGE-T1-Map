@@ -39,7 +39,7 @@ fn assert_close(name: &str, got: &Array3<f64>, want: &Array3<f64>, rtol: f64, at
 }
 
 fn mp() -> Mp2rageParams {
-    Mp2rageParams { tr: 4.3, tis: (0.840, 2.370), flip: (5.0, 6.0), nz: (64.0, 128.0), flash_tr: 7.0e-3, inv_eff: 0.96 }
+    Mp2rageParams { tr: 4.3, tis: (0.840, 2.370), flip: (5.0, 6.0), nz: (64.0, 128.0), flash_tr: 7.0e-3, inv_eff: 0.96, t1_b1_slope: 0.0 }
 }
 fn sa() -> Sa2rageParams {
     Sa2rageParams { tr: 2.4, tis: (0.150, 1.500), flip: (6.0, 6.0), nz: (24.0, 24.0), flash_tr: 5.0e-3, average_t1: 1.5 }
@@ -60,9 +60,13 @@ fn sa2rage_pipeline_matches_golden() {
         &mp(),
         &sa(),
         false, // fallback_uncorrected off → golden parity
+        false, // keep_sign off → golden parity
     );
     assert_close("SA T1_corr(ms)", &out.t1_corr, &golden("v_corr_T1_ms"), 1e-6, 1e-4);
     assert_close("SA UNI_corr", &out.uni_corr, &golden("v_corr_UNI"), 0.0, 0.0);
+    let b1: Array3<f32> = read_npy(repo().join("tools/golden/v_b1_resampled_mp.npy")).unwrap();
+    let b1 = Array3::from_shape_fn(b1.dim(), |p| if out.mask[p] && !b1[p].is_nan() { b1[p] as f64 } else { 0.0 });
+    assert_close("SA B1", &out.b1, &b1, 1e-6, 1e-6);
     // (uncorrected T1 = t1_from_uni is validated unmasked in the core parity test;
     //  here it is masked to brain, so we don't re-compare it against v_uncorr_T1_s.)
 }

@@ -29,11 +29,18 @@ def build_parser():
                    help="Subject label for file names (default: from DICOM PatientID).")
 
     g = p.add_argument_group('MP2RAGE')
-    g.add_argument('--trflash', type=float, default=7.0, metavar='MS',
-                   help="MP2RAGE GRE readout TR (echo spacing) in ms. NOT stored in "
-                        "DICOM; confirm from the protocol printout. +/-1 ms ~ +/-40 ms T1.")
+    g.add_argument('--trflash', type=float, default=None, metavar='MS',
+                   help="MP2RAGE GRE readout TR (echo spacing) in ms. If not given: "
+                        "RepetitionTimeExcitation from the UNI's .json sidecar, else 7.0 is "
+                        "assumed, with a warning. Confirm from the protocol printout. "
+                        "+/-1 ms ~ +/-40 ms T1.")
     g.add_argument('--inv-eff', type=float, default=0.96,
                    help="Adiabatic inversion efficiency (valid at 3T and 7T).")
+    g.add_argument('--t1-b1-slope', type=float, default=0.0, metavar='MS',
+                   help="Take a residual slope of T1 on B1 out of the B1-corrected T1: this "
+                        "many ms off for each 0.1 of B1 above 1, added below 1. 0 is off. 15 "
+                        "was measured at 7T in one group's studies. Not a standard step: see "
+                        "the README.")
     g.add_argument('--b0', type=float, default=None, metavar='TESLA',
                    help="Field strength (default: auto-detect from header). Sets the "
                         "3T vs 7T default for the SA2RAGE average-T1.")
@@ -44,6 +51,10 @@ def build_parser():
                    help="MP2RAGE readout flip angles in deg (NIfTI mode override).")
     g.add_argument('--mp2rage-slices', type=int, default=None, metavar='N',
                    help="MP2RAGE slices-per-slab (override; default from header/geometry).")
+    g.add_argument('--mp2rage-nz', type=int, nargs=2, default=None, metavar=('BEFORE', 'AFTER'),
+                   help="MP2RAGE pulses before and after the k-space centre of each readout. "
+                        "By default worked out from the slices and partial Fourier, which "
+                        "is wrong for some versions of the sequence.")
 
     gb = p.add_argument_group('B1 source (generic B1 map; alternative to SA2RAGE)')
     gb.add_argument('--b1-map', default=None, metavar='PATH',
@@ -73,6 +84,13 @@ def build_parser():
                     help="SA2RAGE 2nd delay in s (default 1.5).")
     g2.add_argument('--sa2rage-fa', type=float, nargs=2, default=None, metavar=('A1', 'A2'),
                     help="SA2RAGE two flip angles in deg (default: header FA for both).")
+    g2.add_argument('--sa2rage-trflash', type=float, default=None, metavar='MS',
+                    help="SA2RAGE GRE readout TR (echo spacing) in ms. If not given: from "
+                         "the header, else 5.0 is assumed, with a warning.")
+    g2.add_argument('--sa2rage-keep-sign', action='store_true',
+                    help="Use the first SA2RAGE image as saved. By default it gets its sign "
+                         "back in the middle of the brain, where B1 is above about 1.1 and "
+                         "the scanner saved a magnitude.")
     g2.add_argument('--sa2rage-avgt1', type=float, default=None, metavar='S',
                     help="Average brain T1 assumed for the SA2RAGE B1 lookup "
                          "(default: 1.2 s at <=3T, 1.5 s at 7T).")
@@ -98,12 +116,13 @@ def build_parser():
 def main(argv=None):
     args = build_parser().parse_args(argv)
     run(args.inputs, args.output,
-        trflash_ms=args.trflash, inv_eff=args.inv_eff,
+        trflash_ms=args.trflash, inv_eff=args.inv_eff, t1_b1_slope=args.t1_b1_slope,
         sa2rage_tr=args.sa2rage_tr, sa2rage_td1=args.sa2rage_td1,
         sa2rage_td2=args.sa2rage_td2, sa2rage_fa=args.sa2rage_fa,
-        sa2rage_avgt1=args.sa2rage_avgt1, b0=args.b0,
+        sa2rage_avgt1=args.sa2rage_avgt1, sa2rage_trflash_ms=args.sa2rage_trflash,
+        sa2rage_keep_sign=args.sa2rage_keep_sign, b0=args.b0,
         mp2rage_slices=args.mp2rage_slices, mp2rage_tis=args.mp2rage_tis,
-        mp2rage_fa=args.mp2rage_fa,
+        mp2rage_fa=args.mp2rage_fa, mp2rage_nz=args.mp2rage_nz,
         b1_map=args.b1_map, b1_map_type=args.b1_map_type,
         b1_ref_angle=args.b1_ref_angle,
         subject=args.subject, keep_uncorrected=not args.no_uncorrected,

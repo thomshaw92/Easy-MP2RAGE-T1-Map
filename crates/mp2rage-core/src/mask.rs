@@ -2,7 +2,7 @@
 
 use ndarray::Array3;
 
-use crate::filt::{binary_closing, binary_fill_holes};
+use crate::filt::{binary_closing, binary_fill_holes, count_around};
 
 /// `np.percentile(values, q)` with the default 'linear' method.
 pub fn percentile(values: &[f64], q: f64) -> f64 {
@@ -25,11 +25,15 @@ pub fn percentile(values: &[f64], q: f64) -> f64 {
 }
 
 /// Crude head/brain mask from a magnitude image (port of `brain_mask`):
-/// threshold at `frac * p99.5`, close (2 iters), fill holes.
+/// threshold at `frac * p99.5`, close (2 iters), fill holes, then fill holes that are
+/// open to the outside (dark vessels, sinuses) where over 80% of the 15 x 15 x 15
+/// voxels around (over 2700 of 3375) are in the mask.
 pub fn brain_mask(vol: &Array3<f64>, frac: f64) -> Array3<bool> {
     let flat: Vec<f64> = vol.iter().copied().collect();
     let thr = frac * percentile(&flat, 99.5);
     let m = vol.mapv(|x| x > thr);
     let m = binary_closing(&m, 2);
-    binary_fill_holes(&m)
+    let m = binary_fill_holes(&m);
+    let around = count_around(&m, 7);
+    Array3::from_shape_fn(m.dim(), |p| m[p] || around[p] > 2700)
 }

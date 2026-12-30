@@ -46,7 +46,10 @@ fn aff(a: &[f32]) -> Affine {
     m
 }
 fn mp_params(p: &[f64]) -> Mp2rageParams {
-    Mp2rageParams { tr: p[0], tis: (p[1], p[2]), flip: (p[3], p[4]), nz: (p[5], p[6]), flash_tr: p[7], inv_eff: p[8] }
+    Mp2rageParams {
+        tr: p[0], tis: (p[1], p[2]), flip: (p[3], p[4]), nz: (p[5], p[6]), flash_tr: p[7], inv_eff: p[8],
+        t1_b1_slope: p.get(9).copied().unwrap_or(0.0),
+    }
 }
 fn sa_params(p: &[f64]) -> Sa2rageParams {
     Sa2rageParams { tr: p[0], tis: (p[1], p[2]), flip: (p[3], p[4]), nz: (p[5], p[6]), flash_tr: p[7], average_t1: p[8] }
@@ -60,6 +63,7 @@ pub struct T1Result {
     uni_corr: Vec<f32>,
     t1_uncorr: Vec<f32>,
     dims: Vec<u32>,
+    sign_voxels: u32,
 }
 
 #[wasm_bindgen]
@@ -89,12 +93,18 @@ impl T1Result {
     pub fn dims(&self) -> Vec<u32> {
         self.dims.clone()
     }
+    /// SA2RAGE voxels whose first image got its sign back (see `sign.rs`).
+    #[wasm_bindgen(getter)]
+    pub fn sign_voxels(&self) -> u32 {
+        self.sign_voxels
+    }
 }
 
 /// B1-corrected T1 from MP2RAGE UNI + INV2 + SA2RAGE (2-volume) source.
 ///
 /// `dims`/`sa_dims` are `[nx,ny,nz]`; affines are row-major 4x4 (len 16);
-/// `mp` = [TR,TI1,TI2,FA1,FA2,NZ1,NZ2,TRFLASH,invEff];
+/// `mp` = [TR,TI1,TI2,FA1,FA2,NZ1,NZ2,TRFLASH,invEff] and, if wanted, the slope of T1
+/// on B1 to take out (ms per 0.1 of B1);
 /// `sa` params = [TR,TI1,TI2,FA1,FA2,NZ1,NZ2,TRFLASH,avgT1].
 #[wasm_bindgen]
 pub fn t1map_sa2rage(
@@ -121,6 +131,7 @@ pub fn t1map_sa2rage(
         &mp_params(mp),
         &sa_params(sa_p),
         fallback_uncorrected,
+        false, // the sign of the first SA2RAGE image is put back
     );
     T1Result {
         t1: flat_ifast(&out.t1_corr),
@@ -128,6 +139,7 @@ pub fn t1map_sa2rage(
         uni_corr: flat_ifast(&out.uni_corr),
         t1_uncorr: flat_ifast(&out.t1_uncorr),
         dims: vec![nx as u32, ny as u32, nz as u32],
+        sign_voxels: out.sign_voxels as u32,
     }
 }
 
@@ -174,6 +186,7 @@ pub fn t1map_b1(
         uni_corr: flat_ifast(&out.uni_corr),
         t1_uncorr: flat_ifast(&out.t1_uncorr),
         dims: vec![nx as u32, ny as u32, nz as u32],
+        sign_voxels: out.sign_voxels as u32,
     }
 }
 

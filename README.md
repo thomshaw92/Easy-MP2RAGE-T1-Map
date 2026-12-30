@@ -71,11 +71,20 @@ Output:
 
 Check these against your protocol:
 
-- --trflash is the MP2RAGE GRE readout TR (echo spacing). It is not stored in
-  DICOM. Default is 7.0 ms. An error of 1 ms is about 40 ms in T1.
+- --trflash is the MP2RAGE GRE readout TR (the time between pulses, in ms). It is
+  not stored in DICOM. For NIfTI input it is read from the UNI's .json sidecar if
+  the value there looks right. Otherwise 7.0 ms is assumed, with a warning in the
+  log. An error of 1 ms is about 40 ms in T1.
+- The number of pulses before and after the k-space centre is worked out from the
+  slices and partial Fourier (NZ in the log). This is wrong for some versions of
+  the sequence. Override with --mp2rage-nz BEFORE AFTER.
 - SA2RAGE outer TR, second delay and second flip angle are not reliably in the
   header. Header-derived defaults are used. Override with --sa2rage-tr,
-  --sa2rage-td2, --sa2rage-fa.
+  --sa2rage-td2, --sa2rage-fa. If the header has no time between pulses, 5.0 ms is
+  assumed, with a warning. Override with --sa2rage-trflash.
+- The first SA2RAGE image is negative where B1 is above about 1.1 (the middle of
+  the brain at 7T), but scanners save magnitudes. Those voxels get their sign back
+  and the log gives their number. --sa2rage-keep-sign turns this off.
 - Field strength is auto-detected and sets the SA2RAGE average T1 (1.2 s at 3T
   and below, 1.5 s at 7T). Override with --b0 or --sa2rage-avgt1.
 - With --b1-map, set --b1-map-type to how it stores B1: tfl (Siemens flip-angle
@@ -87,6 +96,21 @@ Check these against your protocol:
     cargo run -p mp2rage-cli --release -- \
       --uni UNI.nii.gz --inv2 INV2.nii.gz --b1-map B1.nii.gz \
       --b1-map-type tfl --b1-extend-fov --out out
+
+## Residual slope of T1 on B1 (an option, off by default)
+
+After the B1 correction, T1 can still rise with B1. --t1-b1-slope S (Python and Rust)
+takes that out: S ms off T1 for each 0.1 of B1 above 1, and S ms added for each 0.1 below.
+On the web page it is the field under Sequence parameters, Advanced. The default is 0,
+which changes nothing.
+
+- It is not a standard step. Do not use it at another field strength without checking.
+- 15 ms per 0.1 was measured at 7 tesla in five studies of one group (white matter 15.5,
+  95% interval 14.1 to 17.0).
+- The likely cause is magnetisation transfer.
+- All of it is taken out for a T1 of 0.7 to 2.5 s, fading to none at 0.5 s and at 4 s.
+  The B1-corrected UNI is made from the new T1. The uncorrected T1 does not change.
+- The Python tool and the web page write the value into the parameters file.
 
 ## Run the web app locally
 
@@ -114,6 +138,7 @@ client-side; there is no backend and your images are never uploaded.
 
 Tests:
 
+    python tests/test_pipeline.py  # Python pipeline on made-up scans
     cargo test                     # Rust core parity + CLI + WASM API
     node web/test/e2e_node.mjs     # headless data path (WASM in Node)
 

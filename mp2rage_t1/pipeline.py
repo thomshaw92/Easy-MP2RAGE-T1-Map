@@ -1,13 +1,16 @@
 """End-to-end MP2RAGE T1 mapping pipeline (SA2RAGE or generic B1 map)."""
 from __future__ import annotations
+import heapq
 import json
 import os
 import tempfile
+from itertools import product
 
 import numpy as np
 import nibabel as nib
-from scipy.ndimage import (map_coordinates, gaussian_filter,
-                           binary_fill_holes, binary_closing)
+from scipy.ndimage import (map_coordinates, gaussian_filter, uniform_filter,
+                           minimum_filter, label, binary_fill_holes,
+                           binary_closing, binary_opening, binary_dilation)
 
 from . import dicom_io as dio
 from . import model as mp
@@ -68,7 +71,85 @@ def brain_mask(vol, frac=0.12):
     m = vol > frac * np.percentile(vol, 99.5)
     m = binary_closing(m, iterations=2)
     m = binary_fill_holes(m)
-    return m
+    # holes that are open to the outside (dark vessels, sinuses): filled where over 80% of
+    # the 15 x 15 x 15 voxels around, so over 2700 of 3375, are in the mask. The half keeps
+    # the comparison clear of rounding, as the Rust core counts whole voxels.
+    return m | (uniform_filter(m.astype(np.float32), 15) > 2700.5 / 3375)
+
+
+def restore_sign(s1, s2, vox, Iv, B1v):
+    """Give the first SA2RAGE image its sign back where the scanner's magnitude lost it.
+
+    That image passes zero at a relative B1 near 1.1 and is negative above. Read from the
+    magnitude, B1 turns back down there: a false dip inside a dark ring, in the middle of
+    the brain at 7T. So each low spot of the B1 map within 32 mm of the brain's centre is
+    filled up to its rim (a watershed against the brain's edge), and it is a false dip if
+    the rim comes within 0.11 of the B1 where the image passes zero.
+    Lengths in voxels suit the usual 4 mm grid.
+
+    s1, s2  : the two images, on the SA2RAGE's own grid
+    vox     : voxel size in mm
+    Iv, B1v : the ratio to B1 lookup, Iv ascending
+
+    Returns the first image and the mask of voxels whose sign was put back. A pair that
+    has negative values already is left alone.
+    """
+    out = np.zeros(s1.shape, bool)
+    zero = np.interp(0.0, Iv, B1v)
+    strong = s2 > 0.15 * np.percentile(s2[s2 > 0], 99)
+    lab, n = label(binary_opening(strong, iterations=2))
+    if (s1 < 0).any() or Iv[0] >= 0 or n == 0:
+        return s1, out
+    brain = binary_dilation(lab == np.bincount(lab.ravel())[1:].argmax() + 1) & strong
+
+    # rounded, so that voxels that tie here tie in the Rust core too
+    r = np.where(brain, s1 / np.where(s2 > 0, s2, 1), 1.0)
+    b1 = np.round(np.interp(gaussian_filter(r, 0.7), Iv, B1v), 9)
+    near = np.ones((3, 3, 3), bool)
+    ball = ((np.indices((5, 5, 5)) - 2) ** 2).sum(axis=0) <= 4
+    edge = binary_dilation(~brain, ball)              # outside, and the outer 2 voxels
+    centre = np.argwhere(brain).mean(axis=0)
+
+    def from_centre(ijk):
+        return np.linalg.norm((ijk - centre) * vox, axis=-1)
+
+    seeds = np.argwhere(~edge & (b1 < zero - 0.04) & (minimum_filter(b1, size=3) == b1))
+    seeds = seeds[from_centre(seeds) < 40]
+    seeds = seeds[np.argsort(b1[tuple(seeds.T)], kind='stable')]
+
+    # the watershed: lowest voxel first, then first come, each voxel going to the side that
+    # reaches it first. Flat lists with a margin of 1 voxel, because this is plain Python.
+    shape = tuple(n + 2 for n in s1.shape)
+    steps = [(i * shape[1] + j) * shape[2] + k
+             for i, j, k in product((-1, 0, 1), repeat=3) if (i, j, k) != (0, 0, 0)]
+    height = np.pad(b1, 1).ravel().tolist()
+    taken = np.pad(edge.astype(int), 1, constant_values=1).ravel().tolist()
+    shore = np.flatnonzero(np.pad(edge & binary_dilation(~edge, near), 1)).tolist()
+
+    def basin(seed):
+        side = list(taken)                            # 0: free, 1: the edge's, 2: the seed's
+        side[seed] = 2
+        queue = [(height[i], 0, i) for i in shore + [seed]]
+        heapq.heapify(queue)
+        count = 0
+        while queue:
+            i = heapq.heappop(queue)[2]
+            for s in steps:
+                if not side[i + s]:
+                    side[i + s] = side[i]
+                    count += 1
+                    heapq.heappush(queue, (height[i + s], count, i + s))
+        return (np.array(side).reshape(shape) == 2)[1:-1, 1:-1, 1:-1]
+
+    for p in seeds:
+        if out[tuple(p)]:
+            continue
+        dip = basin(int(np.ravel_multi_index(p + 1, shape)))
+        rim = binary_dilation(dip, near) & ~dip & brain
+        if (dip.sum() >= 8 and rim.any() and zero - np.median(b1[rim]) < 0.11
+                and from_centre(np.argwhere(dip).mean(axis=0)) < 32):
+            out |= dip
+    return np.where(out, -s1, s1), out
 
 
 def _savenii(data, ref_img, path, dtype=np.float32):
@@ -88,10 +169,11 @@ def _load_series(rec, workdir, tag):
 # ---------------------------------------------------------------------------
 # main entry
 # ---------------------------------------------------------------------------
-def run(inputs, output, *, trflash_ms=7.0, inv_eff=0.96,
+def run(inputs, output, *, trflash_ms=None, inv_eff=0.96, t1_b1_slope=0.0,
         sa2rage_tr=None, sa2rage_td1=None, sa2rage_td2=None,
         sa2rage_fa=None, sa2rage_nz=None, sa2rage_avgt1=None, b0=None,
-        mp2rage_slices=None, mp2rage_tis=None, mp2rage_fa=None,
+        sa2rage_trflash_ms=None, sa2rage_keep_sign=False,
+        mp2rage_slices=None, mp2rage_tis=None, mp2rage_fa=None, mp2rage_nz=None,
         b1_map=None, b1_map_type='tfl', b1_ref_angle=80.0,
         subject=None, keep_uncorrected=True, fallback_uncorrected=False,
         denoise_uni=False, extend_fov=False,
@@ -134,10 +216,20 @@ def run(inputs, output, *, trflash_ms=7.0, inv_eff=0.96,
     uni = uni_img.get_fdata()
     B0 = dio.detect_b0(by, b0)
     log(f"  field strength: {B0:.1f} T ({'override' if b0 else 'header'})")
-    MP = dio.build_mp2rage_params(by, uni_img, trflash_ms / 1000.0, inv_eff, b0=B0,
-                                  slices=mp2rage_slices, tis=mp2rage_tis, fa=mp2rage_fa)
+    MP = dio.build_mp2rage_params(by, uni_img,
+                                  None if trflash_ms is None else trflash_ms / 1000.0,
+                                  inv_eff, b0=B0, slices=mp2rage_slices, tis=mp2rage_tis,
+                                  fa=mp2rage_fa, nz=mp2rage_nz)
     log(f"  MP2RAGE: TR={MP['TR']}s TIs={MP['TIs']} FA={MP['FlipDegrees']} "
-        f"NZ={MP['NZslices']} TRFLASH={MP['TRFLASH']*1e3:.2f}ms (supplied)")
+        f"NZ={MP['NZslices']} TRFLASH={MP['TRFLASH']*1e3:.2f}ms ({MP['TRFLASH_from']})")
+    if MP['TRFLASH_from'] == 'assumed':
+        log("  WARNING: the MP2RAGE's TRFLASH (time between pulses) is not in the header. "
+            "7.0 ms is assumed; 1 ms off is about 40 ms in T1. Give it with --trflash.")
+    if not mp._timing_valid(MP['TR'], MP['TIs'], MP['NZslices'], MP['TRFLASH']):
+        log("  WARNING: the MP2RAGE's pulses do not fit between its inversion times. Give "
+            "the counts with --mp2rage-nz, or the time between pulses with --trflash.")
+    if t1_b1_slope:
+        log(f"  T1's slope on B1: {t1_b1_slope:g} ms per 0.1 of B1 is taken out")
 
     # ---- 3. brain mask -----------------------------------------------------
     if 'inv2' in by:
@@ -173,6 +265,7 @@ def run(inputs, output, *, trflash_ms=7.0, inv_eff=0.96,
         # ---- 5. SA2RAGE ratio -> relative B1 ------------------------------
         sa_img = _load_series(by['sa2rage'], workdir, 'sa2rage')
         sa = sa_img.get_fdata()
+        sa = np.where(np.isfinite(sa), sa, 0.0)       # no signal, so no weight in the smoothing
         if sa.ndim != 4 or sa.shape[-1] < 2:
             raise SystemExit("SA2RAGE series is not the expected 2-volume (S1,S2) image.")
         S_a, S_b = sa[..., 0], sa[..., 1]
@@ -180,13 +273,20 @@ def run(inputs, output, *, trflash_ms=7.0, inv_eff=0.96,
         avgt1 = sa2rage_avgt1 if sa2rage_avgt1 is not None else (1.2 if B0 < 5 else 1.5)
         SA = dio.build_sa2rage_params(by, sa_img, tr=sa2rage_tr, td1=sa2rage_td1,
                                       td2=sa2rage_td2, fa=sa2rage_fa, nz=sa2rage_nz,
-                                      average_t1=avgt1)
+                                      average_t1=avgt1,
+                                      trflash_s=(None if sa2rage_trflash_ms is None
+                                                 else sa2rage_trflash_ms / 1000.0))
         log(f"  SA2RAGE: TR={SA['TR']}s TIs={SA['TIs']} FA={SA['FlipDegrees']} "
             f"NZ={SA['NZslices']} TRFLASH={SA['TRFLASH']*1e3:.2f}ms averageT1={avgt1}s")
+        if SA['TRFLASH_from'] == 'assumed':
+            log("  WARNING: the SA2RAGE's TRFLASH (time between pulses) is not in the header. "
+                "5.0 ms is assumed. Give it with --sa2rage-trflash.")
 
         B1v, Iv = mp.sa2rage_lookuptable(SA['TR'], SA['TIs'], SA['FlipDegrees'],
                                          SA['NZslices'], SA['TRFLASH'], SA['averageT1'])
-        order = np.argsort(Iv)
+        # only as far as the ratio falls (B1 of about 1.8 to 2): beyond that it rises again,
+        # and two B1s share one negative ratio
+        order = np.argsort(Iv[:np.argmin(Iv) + 1])
         Iv_s, B1v_s = Iv[order], B1v[order]
 
         def ratio_to_b1(num, den):
@@ -201,24 +301,33 @@ def run(inputs, output, *, trflash_ms=7.0, inv_eff=0.96,
             cand[tag] = (np.nanmedian(b1[sa_mask]), (n, d))
         best = min(cand, key=lambda k: abs(cand[k][0] - 1.0))
         n_, d_ = cand[best][1]
-        ratio_low, b1_low = ratio_to_b1(n_, d_)
-        log(f"  SA2RAGE S1/S2 order '{best}', brain B1 median={cand[best][0]:.3f}")
+        SA['sign_restored_voxels'] = 0
+        if not sa2rage_keep_sign:
+            n_, flipped = restore_sign(n_, d_, np.linalg.norm(sa_img.affine[:3, :3], axis=0),
+                                       Iv_s, B1v_s)
+            SA['sign_restored_voxels'] = int(flipped.sum())
+            if flipped.any():
+                log(f"  SA2RAGE: the first image got its sign back in {flipped.sum()} voxels "
+                    f"(B1 above {np.interp(0, Iv_s, B1v_s):.2f})")
+        # smoothed by the signal, not as a plain ratio, which is noisy and biased where S2 is weak
+        ratio_low, b1_low = ratio_to_b1(gaussian_filter(n_ * d_, 1.0),
+                                        gaussian_filter(d_ * d_, 1.0))
+        log(f"  SA2RAGE S1/S2 order '{best}', brain B1 median={np.nanmedian(b1_low[sa_mask]):.3f}")
 
         b1_low_f = np.where(np.isfinite(b1_low), b1_low, np.nanmedian(b1_low[sa_mask]))
-        b1_low_f = gaussian_filter(b1_low_f, 1.0)
         B1_out = resample_to(nib.Nifti1Image(b1_low_f.astype(np.float32), sa_img.affine),
                              uni_img, order=1)
         B1_out[~mask] = np.nan
 
         # ---- 6. B1-corrected T1 (iterative SA2RAGE correction) ------------
         ratio_f = np.where(np.isfinite(ratio_low), ratio_low, np.nanmedian(ratio_low[sa_mask]))
-        ratio_f = gaussian_filter(ratio_f, 1.0)
         ratio_mp = resample_to(nib.Nifti1Image(ratio_f.astype(np.float32), sa_img.affine),
                                uni_img, order=1)
         ratio_mp[~mask] = 0
 
         res = mp.t1b1_correct(uni, ratio_mp, MP, SA, brain=mask.astype(float),
-                              inversion_efficiency=inv_eff, n_iter=3)
+                              inversion_efficiency=inv_eff, n_iter=3,
+                              t1_b1_slope=t1_b1_slope)
         T1c, B1c, UNIc = res['T1'], res['B1'], res['MP2RAGEcorr']
         noncoverged = (B1c >= 1.9) | (B1c <= 0.05) | np.isclose(T1c, 4000.0, atol=2.0)
 
@@ -267,7 +376,8 @@ def run(inputs, output, *, trflash_ms=7.0, inv_eff=0.96,
 
         res = mp.t1b1_correct_with_b1map(uni, np.nan_to_num(B1_grid, nan=0.0), MP,
                                          brain=mask.astype(float),
-                                         inversion_efficiency=inv_eff)
+                                         inversion_efficiency=inv_eff,
+                                         t1_b1_slope=t1_b1_slope)
         T1c, UNIc = res['T1'], res['MP2RAGEcorr']
         noncoverged = np.isclose(T1c, 4000.0, atol=2.0)
         b1_prov = dict(source=b1_src, type=b1_map_type,
@@ -314,9 +424,11 @@ def run(inputs, output, *, trflash_ms=7.0, inv_eff=0.96,
         inputs={i['klass']: os.path.abspath(i['path']) for i in infos},
         mp2rage={k: v for k, v in MP.items() if not k.startswith('_')},
         inversion_efficiency=inv_eff,
+        t1_b1_slope_ms_per_tenth=t1_b1_slope,
         trflash_supplied_ms=trflash_ms,
         notes=[
-            "MP2RAGE TRFLASH (GRE readout TR) is not stored in DICOM; supplied via --trflash.",
+            "MP2RAGE TRFLASH (GRE readout TR) is not stored in DICOM; TRFLASH_from says "
+            "where the value came from.",
         ],
     )
     if SA is not None:

@@ -247,7 +247,7 @@ def detect_b0(by, override=None):
 
 
 def build_mp2rage_params(by, uni_img, trflash_s, inv_eff, b0=7.0,
-                         slices=None, tis=None, fa=None):
+                         slices=None, tis=None, fa=None, nz=None):
     uni = by['uni']
     asc = uni['asc']
     if asc:                                   # DICOM: exact
@@ -278,23 +278,33 @@ def build_mp2rage_params(by, uni_img, trflash_s, inv_eff, b0=7.0,
         acc3d = 1
         n_sl = slices or partition_count(uni_img.shape[:3], uni_img.affine,
                                          m.get('ImageOrientationPatient'))
-        if not n_sl:
-            raise SystemExit("Could not infer MP2RAGE slices-per-slab; pass --mp2rage-slices.")
+        if not n_sl and nz is None:
+            raise SystemExit("Could not infer MP2RAGE slices-per-slab; pass --mp2rage-slices "
+                             "or --mp2rage-nz.")
         B0 = float(b0)
-    nz_bef = round(n_sl * (pf - 0.5) / acc3d)
-    nz_aft = round(n_sl * 0.5 / acc3d)
+    if nz is None:
+        nz = (round(n_sl * (pf - 0.5) / acc3d), round(n_sl * 0.5 / acc3d))
+    # time between pulses: the user's, else the sidecar's, unless that holds the outer TR
+    # or next to nothing (some sequence versions)
+    trflash_from = '--trflash'
+    if trflash_s is None:
+        trflash_s = float(uni['meta'].get('RepetitionTimeExcitation') or 0)
+        trflash_from = 'sidecar'
+        if trflash_s <= 0.001 or trflash_s == uni['meta']['RepetitionTime']:
+            trflash_s, trflash_from = 0.007, 'assumed'
     return dict(B0=float(B0), TR=float(TR), TIs=(float(TIs[0]), float(TIs[1])),
                 FlipDegrees=(float(FA[0]), float(FA[1])),
-                NZslices=(int(nz_bef), int(nz_aft)), TRFLASH=float(trflash_s),
-                inv_eff=float(inv_eff), _pf=float(pf), _slices=int(n_sl))
+                NZslices=(int(nz[0]), int(nz[1])), TRFLASH=float(trflash_s),
+                TRFLASH_from=trflash_from,
+                inv_eff=float(inv_eff), _pf=float(pf), _slices=int(n_sl or 0))
 
 
 def build_sa2rage_params(by, sa_img, tr=None, td1=None, td2=None, fa=None,
-                         nz=None, slices=None, average_t1=1.5):
+                         nz=None, slices=None, average_t1=1.5, trflash_s=None):
     sa = by['sa2rage']
     asc = sa['meta']
     if sa['asc']:
-        trflash = sa['asc'].get('alTR[0]', 5000) / 1e6
+        hdr_trflash = sa['asc'].get('alTR[0]', 0) / 1e6
         hdr_td1 = sa['asc'].get('alTI[0]', 150000) / 1e6
         hdr_fa = float(sa['asc'].get('adFlipAngleDegree[0]', 6.0))
         n_sl = slices or sa['asc'].get('sKSpace.lImagesPerSlab') \
@@ -302,19 +312,22 @@ def build_sa2rage_params(by, sa_img, tr=None, td1=None, td2=None, fa=None,
         pf = pf_fraction(sa['asc'].get('sKSpace.ucSlicePartialFourier'))
     else:
         m = sa['meta']
-        trflash = m.get('RepetitionTimeExcitation') or 0.005
+        hdr_trflash = m.get('RepetitionTimeExcitation')
         hdr_td1 = 0.150
         hdr_fa = float(m.get('FlipAngle', 6.0) or 6.0)
         pf = m.get('PartialFourier') or 1.0
         n_sl = slices or partition_count(sa_img.shape[:3], sa_img.affine,
                                          m.get('ImageOrientationPatient')) or 48
+    trflash_from = '--sa2rage-trflash'
+    if trflash_s is None:
+        trflash_s, trflash_from = (hdr_trflash, 'header') if hdr_trflash else (0.005, 'assumed')
     td1 = hdr_td1 if td1 is None else td1
     td2 = 1.5 if td2 is None else td2
     tr = 2.4 if tr is None else tr
     fa = (hdr_fa, hdr_fa) if fa is None else fa
     if nz is None:
         nz = (round(n_sl * (pf - 0.5)) or n_sl // 2, round(n_sl * 0.5))
-    return dict(TR=float(tr), TRFLASH=float(trflash),
+    return dict(TR=float(tr), TRFLASH=float(trflash_s), TRFLASH_from=trflash_from,
                 TIs=(float(td1), float(td2)), FlipDegrees=(float(fa[0]), float(fa[1])),
                 NZslices=(int(nz[0]), int(nz[1])), averageT1=float(average_t1))
 

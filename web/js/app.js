@@ -67,7 +67,7 @@ buildForm($('#b1Grid'), B1_SPEC, 'b1');
 document.querySelectorAll('.presetbtn').forEach((b) => b.onclick = () => applyPreset(b.dataset.preset));
 
 const num = (id) => parseFloat($(id).value);
-const mpParams = () => [num('#mp_tr'), num('#mp_ti1'), num('#mp_ti2'), num('#mp_fa1'), num('#mp_fa2'), num('#mp_nz1'), num('#mp_nz2'), num('#mp_trflash'), num('#mp_inveff')];
+const mpParams = () => [num('#mp_tr'), num('#mp_ti1'), num('#mp_ti2'), num('#mp_fa1'), num('#mp_fa2'), num('#mp_nz1'), num('#mp_nz2'), num('#mp_trflash'), num('#mp_inveff'), num('#t1slope')];
 const saParams = () => [num('#sa_tr'), num('#sa_ti1'), num('#sa_ti2'), num('#sa_fa1'), num('#sa_fa2'), num('#sa_nz1'), num('#sa_nz2'), num('#sa_trflash'), num('#sa_avgt1')];
 
 // ---- file ingest -----------------------------------------------------------
@@ -425,6 +425,7 @@ function resetAll() {
   $('#paramSource').value = 'manual'; $('#paramSrcNote').textContent = 'manual';
   $('#taskSel').value = 't1';
   if ($('#extendFov')) $('#extendFov').checked = false;
+  $('#t1slope').value = 0;
   if ($('#deid')) $('#deid').checked = true;
   if ($('#verbose')) $('#verbose').checked = false;
   refreshRunState();
@@ -516,7 +517,7 @@ function validateBeforeRun(sel) {
     return `SA2RAGE must be a 2-volume (S1,S2) image, this one is ${sa.dims.slice(0, 4).join('×')}. Load the original 2-volume SA2RAGE.`;
   const bad = [];
   const chk = (names, vals) => names.forEach((n, i) => { if (!Number.isFinite(vals[i])) bad.push(n); });
-  chk(['TR', 'TI1', 'TI2', 'FA1', 'FA2', 'NZ1', 'NZ2', 'TRFLASH', 'invEff'], mpParams());
+  chk(['TR', 'TI1', 'TI2', 'FA1', 'FA2', 'NZ1', 'NZ2', 'TRFLASH', 'invEff', 'T1 slope on B1'], mpParams());
   if (mode === 'sa2rage') chk(['SA-TR', 'SA-TD1', 'SA-TD2', 'SA-FA1', 'SA-FA2', 'SA-NZ1', 'SA-NZ2', 'SA-TRFLASH', 'avgT1'], saParams());
   if (mode === 'b1map' && !Number.isFinite(num('#b1_refangle'))) bad.push('ref flip');
   if (task === 'denoise' && !Number.isFinite(num('#reg'))) bad.push('denoise strength');
@@ -543,7 +544,7 @@ $('#run').onclick = async () => {
     const roles = state.files.filter((f) => f.role !== '(ignore)').map((f) => `${f.role}=${f.name}`).join(', ');
     log(`  [verbose] task=${task}  mode=${mode || '-'}  grid=${dims.join('×')}`);
     log(`  [verbose] roles: ${roles || '(none)'}`);
-    log(`  [verbose] MP2RAGE [TR,TI1,TI2,FA1,FA2,NZ1,NZ2,TRFLASH,invEff] = ${mpParams().map((x) => +x.toFixed(4)).join(', ')}`);
+    log(`  [verbose] MP2RAGE [TR,TI1,TI2,FA1,FA2,NZ1,NZ2,TRFLASH,invEff,T1slope] = ${mpParams().map((x) => +x.toFixed(4)).join(', ')}`);
     if (mode === 'sa2rage') log(`  [verbose] SA2RAGE [TR,TD1,TD2,FA1,FA2,NZ1,NZ2,TRFLASH,avgT1] = ${saParams().map((x) => +x.toFixed(4)).join(', ')}`);
     if (mode === 'b1map') log(`  [verbose] B1 map: kind=${$('#b1_type').value} refAngle=${num('#b1_refangle')}° extend-FOV=${$('#extendFov')?.checked}`);
     if (task === 'denoise') log(`  [verbose] denoise β multiplier = ${num('#reg')}`);
@@ -567,6 +568,7 @@ $('#run').onclick = async () => {
   }
 
   log(`\n▶ ${task === 'b1only' ? 'SA2RAGE → B1 map' : mode + ' correction'} …`);
+  if (task === 't1' && num('#t1slope')) log(`  T1's slope on B1: ${num('#t1slope')} ms per 0.1 of B1 is taken out`);
   const inv2Copy = inv2 ? inv2.data.slice() : uniCopy.slice();
   const msg = { mode, uni: uniCopy, inv2: inv2Copy, dims: Uint32Array.from(dims), uniAff: uni.affine, mp: Float64Array.from(mpParams()) };
   msg.fallback = $('#fallbackUncorr') ? $('#fallbackUncorr').checked : false;
@@ -626,6 +628,7 @@ async function onResult(res, uni, task, mode, t0) {
   }
   const secs = ((performance.now() - t0) / 1000).toFixed(1);
   log(`✔ done in ${secs}s (wasm ${res.ms?.toFixed(0)} ms)`);
+  if (res.signVoxels) log(`  SA2RAGE: the first image got its sign back in ${res.signVoxels} voxels, where B1 is above about 1.1`);
   if ($('#verbose')?.checked) {
     for (const [k, o] of Object.entries(outputs)) {
       if (k === 'uni' || k === '__preview') continue;
@@ -687,6 +690,7 @@ async function buildDownloads(task, mode, uni) {
   const prov = {
     software: 'easy-mp2rage-t1map (wasm)', task, mode,
     mp2rage: mpParams(), sa2rage: mode === 'sa2rage' ? saParams() : undefined,
+    t1_b1_slope_ms_per_tenth: num('#t1slope'),
     b1_map_type: mode === 'b1map' ? $('#b1_type').value : undefined,
     note: 'Computed entirely in-browser; no data uploaded.',
   };

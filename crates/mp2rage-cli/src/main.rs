@@ -20,8 +20,12 @@ fn usage() -> ! {
          [--b1-ref-angle 80] [--b1-extend-fov] [--fallback-uncorrected] --out DIR\n\n\
          MP2RAGE params (defaults 7T): --mp-tr 4.3 --mp-ti 0.840 2.370 --mp-fa 5 6 \
          --mp-nz 64 128 --mp-trflash 0.007 --inv-eff 0.96\n\
+         --t1-b1-slope 0: ms to take off the B1-corrected T1 for each 0.1 of B1 above 1, added below 1 \
+         (0 is off; not a standard step, see the README)\n\
          SA2RAGE params: --sa-tr 2.4 --sa-ti 0.150 1.500 --sa-fa 6 6 --sa-nz 24 24 \
-         --sa-trflash 0.005 --sa-avgt1 1.5"
+         --sa-trflash 0.005 --sa-avgt1 1.5\n\
+         --sa2rage-keep-sign: use the first SA2RAGE image as saved (by default it gets its sign \
+         back where B1 is above about 1.1)"
     );
     exit(2);
 }
@@ -107,7 +111,11 @@ fn main() {
         nz: (f(&m, "mp-nz", 0, 64.0), f(&m, "mp-nz", 1, 128.0)),
         flash_tr: f(&m, "mp-trflash", 0, 7.0e-3),
         inv_eff: f(&m, "inv-eff", 0, 0.96),
+        t1_b1_slope: f(&m, "t1-b1-slope", 0, 0.0),
     };
+    if mp.t1_b1_slope != 0.0 {
+        println!("  T1's slope on B1: {} ms per 0.1 of B1 is taken out", mp.t1_b1_slope);
+    }
 
     let load_ = |p: &str| load(p).unwrap_or_else(|e| {
         eprintln!("{e}");
@@ -136,7 +144,8 @@ fn main() {
             None => { eprintln!("SA2RAGE must be a 2-volume (S1,S2) image"); exit(1); }
         };
         println!("[SA2RAGE B1 source]");
-        run_sa2rage(uni, inv2, &sa_v.c0, s_b, &uni_v.affine, &sa_v.affine, &mp, &sa, fallback)
+        let keep_sign = m.contains_key("sa2rage-keep-sign");
+        run_sa2rage(uni, inv2, &sa_v.c0, s_b, &uni_v.affine, &sa_v.affine, &mp, &sa, fallback, keep_sign)
     } else if let Some(b1_p) = path(&m, "b1-map") {
         let kind = m.get("b1-map-type").and_then(|v| v.first()).map(|s| s.as_str()).unwrap_or("tfl");
         let ref_angle = f(&m, "b1-ref-angle", 0, 80.0);
@@ -149,6 +158,9 @@ fn main() {
         usage();
     };
 
+    if out_data.sign_voxels > 0 {
+        println!("  SA2RAGE: the first image got its sign back in {} voxels", out_data.sign_voxels);
+    }
     save(out, "T1map.nii.gz", &out_data.t1_corr, &uni_v.affine);
     save(out, "B1map.nii.gz", &out_data.b1, &uni_v.affine);
     save(out, "T1map_uncorrected.nii.gz", &out_data.t1_uncorr, &uni_v.affine);

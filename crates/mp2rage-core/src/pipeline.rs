@@ -6,10 +6,11 @@ use ndarray::Array3;
 
 use crate::correct::{t1b1_correct, t1b1_correct_with_b1map};
 use crate::filt::gaussian_filter3;
-use crate::interp::np_interp_vec;
+use crate::interp::{argmin, np_interp_vec};
 use crate::mask::{brain_mask, percentile};
 use crate::model::{sa2rage_lookuptable, t1_from_uni, Mp2rageParams, Sa2rageParams};
 use crate::resample::resample_to;
+use crate::sign::restore_sign;
 use crate::Affine;
 
 pub struct Outputs {
@@ -18,9 +19,10 @@ pub struct Outputs {
     pub t1_uncorr: Array3<f64>, // uncorrected T1 (ms)
     pub uni_corr: Array3<f64>,  // B1-corrected UNI (0..4095)
     pub mask: Array3<bool>,
+    pub sign_voxels: usize,     // SA2RAGE voxels whose first image got its sign back
 }
 
-fn median_finite(vals: &[f64]) -> f64 {
+pub(crate) fn median_finite(vals: &[f64]) -> f64 {
     let mut v: Vec<f64> = vals.iter().copied().filter(|x| x.is_finite()).collect();
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let n = v.len();
@@ -53,6 +55,7 @@ fn uncorrected_t1_ms(uni: &Array3<f64>, mp: &Mp2rageParams, mask: &Array3<bool>)
 }
 
 /// SA2RAGE B1 source (port of the `b1_mode == 'sa2rage'` branch).
+/// `keep_sign` uses the first SA2RAGE image as saved (see `sign.rs`).
 pub fn run_sa2rage(
     uni: &Array3<f64>,
     inv2: &Array3<f64>,
@@ -63,14 +66,20 @@ pub fn run_sa2rage(
     mp: &Mp2rageParams,
     sa: &Sa2rageParams,
     fallback_uncorrected: bool,
+    keep_sign: bool,
 ) -> Outputs {
     let dim = uni.dim();
     let mask = brain_mask(inv2, 0.12);
     let t1_uncorr = uncorrected_t1_ms(uni, mp, &mask);
 
-    // SA2RAGE ratio -> B1 lookup (sorted by intensity for np.interp)
+    // voxels without a value have no signal, so no weight in the smoothing
+    let finite = |a: &Array3<f64>| a.mapv(|v| if v.is_finite() { v } else { 0.0 });
+    let (s_a, s_b) = (&finite(s_a), &finite(s_b));
+
+    // SA2RAGE ratio -> B1 lookup (sorted by intensity for np.interp), only as far as the
+    // ratio falls: beyond that it rises again, and two B1s share one negative ratio
     let (b1v, iv) = sa2rage_lookuptable(sa.tr, sa.tis, sa.flip, sa.nz, sa.flash_tr, sa.average_t1);
-    let mut order: Vec<usize> = (0..iv.len()).collect();
+    let mut order: Vec<usize> = (0..=argmin(&iv)).collect();
     order.sort_by(|&a, &b| iv[a].partial_cmp(&iv[b]).unwrap());
     let iv_s: Vec<f64> = order.iter().map(|&i| iv[i]).collect();
     let b1v_s: Vec<f64> = order.iter().map(|&i| b1v[i]).collect();
@@ -108,24 +117,31 @@ pub fn run_sa2rage(
     let d_ba = (med_ba - 1.0).abs();
     let use_ab = !(d_ba < d_ab);
     let (num, den): (&Array3<f64>, &Array3<f64>) = if use_ab { (s_a, s_b) } else { (s_b, s_a) };
-    let (ratio_low, b1_low) = ratio_to_b1(num, den);
+    let vox = [0, 1, 2].map(|c| (0..3).map(|r| sa_aff[r][c].powi(2)).sum::<f64>().sqrt());
+    let (num, flipped) = if keep_sign {
+        (num.clone(), Array3::from_elem(sad, false))
+    } else {
+        restore_sign(num, den, vox, &iv_s, &b1v_s)
+    };
+    let sign_voxels = flipped.iter().filter(|&&v| v).count();
+    // smoothed (f64) by the signal, not as a plain ratio, which is noisy and biased where S2 is weak
+    let (ratio_low, b1_low) =
+        ratio_to_b1(&gaussian_filter3(&(&num * den), 1.0, false), &gaussian_filter3(&(den * den), 1.0, false));
 
-    // relative B1 map -> smooth (f64) -> resample to MP grid
+    // relative B1 map -> resample to MP grid
     let med_b1 = nanmed_over_samask(&b1_low);
-    let b1_low_f = b1_low.mapv(|v| if v.is_finite() { v } else { med_b1 });
-    let b1_low_g = gaussian_filter3(&b1_low_f, 1.0, false).mapv(|v| v as f32);
-    let mut b1_out = resample_to(&b1_low_g, sa_aff, dim, uni_aff, f64::NAN).mapv(|v| v as f64);
+    let b1_low_f = b1_low.mapv(|v| if v.is_finite() { v } else { med_b1 } as f32);
+    let mut b1_out = resample_to(&b1_low_f, sa_aff, dim, uni_aff, f64::NAN).mapv(|v| v as f64);
     for (idx, &m) in mask.indexed_iter() {
         if !m {
             b1_out[idx] = f64::NAN;
         }
     }
 
-    // SA2RAGE ratio -> smooth (f64) -> resample -> correction input
+    // SA2RAGE ratio -> resample -> correction input
     let med_ratio = nanmed_over_samask(&ratio_low);
-    let ratio_f = ratio_low.mapv(|v| if v.is_finite() { v } else { med_ratio });
-    let ratio_g = gaussian_filter3(&ratio_f, 1.0, false).mapv(|v| v as f32);
-    let mut ratio_mp = resample_to(&ratio_g, sa_aff, dim, uni_aff, f64::NAN).mapv(|v| v as f64);
+    let ratio_f = ratio_low.mapv(|v| if v.is_finite() { v } else { med_ratio } as f32);
+    let mut ratio_mp = resample_to(&ratio_f, sa_aff, dim, uni_aff, f64::NAN).mapv(|v| v as f64);
     for (idx, &m) in mask.indexed_iter() {
         if !m {
             ratio_mp[idx] = 0.0;
@@ -145,7 +161,7 @@ pub fn run_sa2rage(
     }
     let b1 = b1_out.mapv(|v| if v.is_nan() { 0.0 } else { v });
 
-    Outputs { t1_corr, b1, t1_uncorr, uni_corr: res.uni_corr, mask }
+    Outputs { t1_corr, b1, t1_uncorr, uni_corr: res.uni_corr, mask, sign_voxels }
 }
 
 /// Direct B1-map source (port of the `b1_mode == 'b1map'` branch).
@@ -208,5 +224,5 @@ pub fn run_b1map(
             b1[idx] = 0.0;
         }
     }
-    Outputs { t1_corr, b1, t1_uncorr, uni_corr: res.uni_corr, mask }
+    Outputs { t1_corr, b1, t1_uncorr, uni_corr: res.uni_corr, mask, sign_voxels: 0 }
 }

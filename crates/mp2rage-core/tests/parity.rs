@@ -6,8 +6,8 @@
 use std::path::PathBuf;
 
 use mp2rage_core::model::{self, Mp2rageParams, Sa2rageParams};
-use mp2rage_core::{correct, denoise, filt, interp, mask, resample};
-use ndarray::{Array1, Array2, Array3};
+use mp2rage_core::{correct, denoise, filt, interp, mask, pipeline, resample, sign};
+use ndarray::{Array1, Array2, Array3, Array4, Axis};
 use ndarray_npy::read_npy;
 
 const MP_AFF: resample::Affine = [
@@ -84,6 +84,7 @@ fn mp_params() -> Mp2rageParams {
         nz: (64.0, 128.0),
         flash_tr: 7.0e-3,
         inv_eff: 0.96,
+        t1_b1_slope: 0.0,
     }
 }
 
@@ -117,7 +118,7 @@ const ATOL: f64 = 1e-11;
 #[test]
 fn mprage_signal_matches() {
     let p = mp_params();
-    let t1vec = interp::arange(0.05, 5.0 + 1e-9, 0.05);
+    let t1vec = interp::arange_rounded(0.05, 5.0 + 1e-9, 0.05);
     let (s1, s2) = model::mprage_signal(p.tr, p.tis, p.nz, p.flash_tr, p.flip, &t1vec, p.inv_eff);
     assert_close("u_mprage_S1", &s1, &load1("u_mprage_S1"), RTOL, ATOL);
     assert_close("u_mprage_S2", &s2, &load1("u_mprage_S2"), RTOL, ATOL);
@@ -200,6 +201,9 @@ fn brain_mask_matches() {
     let got = mask::brain_mask(&inv2, 0.12);
     assert_eq!(got, load3bool("v_mask"), "brain_mask");
     eprintln!("  v_mask                      OK  ({} true)", got.iter().filter(|&&b| b).count());
+    // a channel that is open to the outside
+    let got = mask::brain_mask(&load3bool("u_holes_in").mapv(f64::from), 0.12);
+    assert_eq!(got, load3bool("u_holes_out"), "brain_mask, open hole");
 }
 
 #[test]
@@ -242,6 +246,40 @@ fn t1b1_correct_with_b1map_matches() {
 }
 
 #[test]
+fn slope_of_t1_on_b1() {
+    // by hand, 15 ms for each 0.1 of B1: all of it at a T1 of 0.7 to 2.5 s, half at 0.6 and
+    // 3.25 s, none at the ends of the lookup and at 4 s, which stands for "no answer"
+    for (t1, b1, new) in [
+        (1.2, 0.7, 1.245), (1.2, 1.2, 1.17), (0.7, 0.8, 0.73), (2.5, 0.8, 2.53), (0.6, 0.8, 0.615),
+        (3.25, 0.8, 3.265), (0.5, 0.8, 0.5), (4.0, 0.8, 4.0), (5.0, 0.8, 5.0),
+    ] {
+        assert!((correct::level_b1(t1, b1, 15.0) - new).abs() < 1e-12, "{t1} {b1}");
+        assert_eq!(correct::level_b1(t1, b1, 0.0), t1);
+    }
+    // both corrections: the formula on Python's T1 and B1, and a corrected UNI that gives the
+    // new T1 back at a B1 of 1
+    let mp = Mp2rageParams { t1_b1_slope: 15.0, ..mp_params() };
+    let (uni, brain) = (load3f64("v_uni"), load3bool("v_mask"));
+    let ratio = load3f32("v_ratio_resampled_mp").mapv(|x| x as f64);
+    let b1 = load3f32("v_b1map_grid_mp").mapv(|x| if x.is_nan() { 0.0 } else { x as f64 });
+    for (name, res, b1) in [
+        ("v_corr_T1_ms", correct::t1b1_correct(&uni, &ratio, &mp, &sa_params(), &brain, 3), load3f64("v_corr_B1")),
+        ("v_b1map_corr_T1_ms", correct::t1b1_correct_with_b1map(&uni, &b1, &mp, &brain), b1.clone()),
+    ] {
+        let t1 = load3f64(name);
+        let want = Array3::from_shape_fn(t1.dim(), |i| {
+            let part = interp::np_interp(t1[i] / 1000.0, &[0.5, 0.7, 2.5, 4.0], &[0.0, 1.0, 1.0, 0.0], 0.0, 0.0);
+            t1[i] - 150.0 * (b1[i] - 1.0) * part
+        });
+        assert_close(name, res.t1_ms.as_slice().unwrap(), want.as_slice().unwrap(), 1e-6, 1e-4);
+        let back = model::t1_from_uni(res.uni_corr.as_slice().unwrap(), &mp);
+        for (new, back) in res.t1_ms.iter().zip(back).filter(|(&t, _)| t > 700.0 && t < 2500.0) {
+            assert!((1000.0 * back - new).abs() < 1.0, "{name}: {new} ms, {back} s from the corrected UNI");
+        }
+    }
+}
+
+#[test]
 fn robust_combination_matches() {
     let uni = load3f64("u_rc_uni");
     let inv1 = load3f64("u_rc_inv1");
@@ -255,7 +293,7 @@ fn t1matrix_matches() {
     // reconstruct the T1(B1,UNI) lookup table (PCHIP inversion over the B1 grid)
     let p = mp_params();
     let b1_vector = interp::arange(0.005, 1.9 + 1e-9, 0.05);
-    let t1_vector = interp::arange(0.5, 5.2 + 1e-9, 0.05);
+    let t1_vector = interp::arange_rounded(0.5, 5.2 + 1e-9, 0.05);
     let mp2rage_vector = linspace(-0.5, 0.5, 100);
     let want = load2("u_T1matrix");
     let mut got = Vec::new();
@@ -279,4 +317,93 @@ fn t1matrix_matches() {
         (want.shape()[0], want.shape()[1]),
         "T1matrix shape"
     );
+}
+
+/// The SA2RAGE ratio to B1 lookup, as far as the ratio falls, ratio ascending.
+fn ratio_to_b1() -> (Vec<f64>, Vec<f64>) {
+    let p = sa_params();
+    let (b1, iv) = model::sa2rage_lookuptable(p.tr, p.tis, p.flip, p.nz, p.flash_tr, p.average_t1);
+    (0..=interp::argmin(&iv)).rev().map(|i| (iv[i], b1[i])).unzip()
+}
+
+#[test]
+fn restore_sign_matches() {
+    let pair: Array4<i16> = read_npy(golden_dir().join("u_sign_pair.npy")).unwrap();
+    let image = |i: usize| pair.index_axis(Axis(3), i).mapv(f64::from);
+    let (iv, b1) = ratio_to_b1();
+    let (s1, got) = sign::restore_sign(&image(0), &image(1), [4.0; 3], &iv, &b1);
+    assert_eq!(got, load3bool("u_sign_mask"), "restore_sign");
+    // a pair that has its sign is left alone
+    let (again, none) = sign::restore_sign(&s1, &image(1), [4.0; 3], &iv, &b1);
+    assert!(again == s1 && !none.iter().any(|&v| v));
+}
+
+/// A made-up head with a B1 that falls from `peak` in the middle to 0.7: the head's
+/// magnitude, that B1, and its SA2RAGE pair saved as magnitudes, with noise.
+fn made_up(peak: f64, noise: f64) -> (Array3<f64>, Array3<f64>, [Array3<f64>; 2]) {
+    let place = |(i, j, k): (usize, usize, usize)| (4.0 * i as f64 - 58.0, 4.0 * j as f64 - 66.0, 4.0 * k as f64 - 54.0);
+    let head = Array3::from_shape_fn((30, 34, 28), |p| {
+        let (x, y, z) = place(p);
+        if (x / 54.0).powi(2) + (y / 62.0).powi(2) + (z / 50.0).powi(2) < 1.0 { 1000.0 } else { 0.0 }
+    });
+    let b1 = Array3::from_shape_fn(head.dim(), |p| {
+        let (x, y, z) = place(p);
+        0.7 + (peak - 0.7) * (-(x * x + y * y + z * z) / 2025.0).exp()
+    });
+    let p = sa_params();
+    let mut seed = 1u64;
+    let mut image = |second: bool| Array3::from_shape_fn(head.dim(), |ix| {
+        let b = b1[ix];
+        let sat = -(b * std::f64::consts::PI / 2.0).cos();
+        let (s1, s2) = model::mprage_signal(p.tr, p.tis, p.nz, p.flash_tr, (b * p.flip.0, b * p.flip.1), &[p.average_t1], sat);
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let even = (seed >> 33) as f64 / (1u64 << 31) as f64 - 0.5;
+        (8.0 * head[ix] * if second { s2[0] } else { s1[0] } + noise * 12f64.sqrt() * even).abs()
+    });
+    let pair = [image(false), image(true)];
+    (head, b1, pair)
+}
+
+fn run_made_up(head: &Array3<f64>, pair: &[Array3<f64>; 2], keep_sign: bool) -> pipeline::Outputs {
+    let aff = [[4.0, 0.0, 0.0, 0.0], [0.0, 4.0, 0.0, 0.0], [0.0, 0.0, 4.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    pipeline::run_sa2rage(head, head, &pair[0], &pair[1], &aff, &aff, &mp_params(), &sa_params(), false, keep_sign)
+}
+
+#[test]
+fn sa2rage_sign_is_put_back() {
+    let (head, _, pair) = made_up(1.3, 0.0);
+    let (as_saved, fixed) = (run_made_up(&head, &pair, true), run_made_up(&head, &pair, false));
+    let (before, after) = (as_saved.b1[[14, 16, 13]], fixed.b1[[14, 16, 13]]);
+    eprintln!("  B1 of 1.3 in the middle: {before:.3} as saved, {after:.3} with the sign of {} voxels put back", fixed.sign_voxels);
+    assert!(before < 1.2 && (after - 1.3).abs() < 0.03 && fixed.sign_voxels > 0);
+    // B1 under 1.0 everywhere: nothing changes
+    let (head, _, pair) = made_up(0.98, 5.0);
+    let (as_saved, fixed) = (run_made_up(&head, &pair, true), run_made_up(&head, &pair, false));
+    assert!(fixed.sign_voxels == 0 && fixed.b1 == as_saved.b1 && fixed.t1_corr == as_saved.t1_corr);
+}
+
+#[test]
+fn smoothing_by_the_signal() {
+    let (head, b1, pair) = made_up(1.0, 10.0);
+    // as it was: B1 from the plain ratio, then smoothed
+    let (i, b) = ratio_to_b1();
+    let plain = Array3::from_shape_fn(b1.dim(), |q| interp::np_interp(pair[0][q] / pair[1][q], &i, &b, 0.85, 0.85));
+    let plain = filt::gaussian_filter3(&plain, 1.0, false);
+    let error = |got: &Array3<f64>| -> f64 {
+        let d: Vec<f64> = head.indexed_iter().filter(|(_, &v)| v > 0.0).map(|(q, _)| (got[q] - b1[q]).powi(2)).collect();
+        (d.iter().sum::<f64>() / d.len() as f64).sqrt()
+    };
+    let (before, after) = (error(&plain), error(&run_made_up(&head, &pair, false).b1));
+    eprintln!("  error of B1 (root mean square): {before:.4} as a plain ratio, {after:.4} by the signal");
+    assert!(after < 0.7 * before);
+}
+
+#[test]
+fn darkest_voxels_get_a_t1() {
+    // both T1 lists hold 5.0 itself, so UNI at its floor reads as 5 s, not as 4 s ("no answer")
+    assert_eq!(interp::arange_rounded(0.05, 5.0 + 1e-9, 0.05)[99], 5.0);
+    assert_eq!(interp::arange_rounded(0.5, 5.2 + 1e-9, 0.05)[90], 5.0);
+    let (b1, _, t1) = correct::build_mp2rage_t1_lookup(&mp_params());
+    let nominal = b1.iter().position(|b| (b - 1.005).abs() < 1e-6).unwrap();
+    assert!((t1[[nominal, 0]] - 5.0).abs() < 1e-9, "{}", t1[[nominal, 0]]);
 }

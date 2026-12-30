@@ -73,7 +73,7 @@ MANIFEST['SA2RAGE'] = {k: (list(v) if isinstance(v, tuple) else v) for k, v in S
 print("[1] unit kernels")
 
 # mprage_signal over a T1 vector (the Bloch model)
-T1vec = np.arange(0.05, 5.0 + 1e-9, 0.05)
+T1vec = np.round(np.arange(0.05, 5.0 + 1e-9, 0.05), 6)
 S1, S2 = M.mprage_signal(MP['TR'], MP['TIs'], MP['NZslices'], MP['TRFLASH'],
                          MP['FlipDegrees'], T1vec, INV_EFF)
 save('u_mprage_S1', S1)
@@ -108,7 +108,7 @@ B1_vec, MP_vec, _fT1 = M._build_mp2rage_t1_lookup(MP, INV_EFF)
 save('u_build_B1_vector', B1_vec)
 save('u_build_MP2RAGE_vector', MP_vec)
 # reconstruct the T1matrix itself (the interpolator wraps it) for a table-level check
-T1_vec = np.arange(0.5, 5.2 + 1e-9, 0.05)
+T1_vec = np.round(np.arange(0.5, 5.2 + 1e-9, 0.05), 6)
 MP2RAGEmatrix = np.full((B1_vec.size, T1_vec.size), np.nan)
 for k, b1val in enumerate(B1_vec):
     I, T = M.mp2rage_lookuptable(MP['TR'], MP['TIs'], b1val * np.asarray(MP['FlipDegrees']),
@@ -139,6 +139,32 @@ mvol[5, 2, 3] = False           # boundary dent
 save('u_morph_in', mvol)
 save('u_morph_closed', binary_closing(mvol, iterations=2))
 save('u_morph_filled', binary_fill_holes(binary_closing(mvol, iterations=2)))
+
+# the mask's holes that are open to the outside: a 5 x 5 channel into a block of head
+hvol = np.zeros((30, 28, 26), dtype=bool)
+hvol[3:27, 3:25, 2:24] = True
+hvol[12:17, 11:16, 8:] = False
+save('u_holes_in', hvol)
+save('u_holes_out', P.brain_mask(hvol.astype(float)))
+
+# the sign of the first SA2RAGE image: a noisy pair in whole numbers, as a scanner saves it,
+# with a B1 of 1.3 in the middle and, beside it, a real low spot that must be left alone
+gx, gy, gz = np.meshgrid(*(4.0 * (np.arange(n) - (n - 1) / 2) for n in (30, 34, 28)), indexing='ij')
+sg_b1 = (0.75 + 0.55 * np.exp(-(gx**2 + gy**2 + gz**2) / 30.0**2)
+         - 0.12 * np.exp(-((gx - 36)**2 + gy**2 + gz**2) / 8.0**2))
+sg_list = np.linspace(0.5, 1.5, 1001)
+sg_sig = np.array([M.mprage_signal(SA['TR'], SA['TIs'], SA['NZslices'], SA['TRFLASH'],
+                                   v * np.asarray(SA['FlipDegrees']), SA['averageT1'],
+                                   inversion_efficiency=-np.cos(v * np.pi / 2.0)) for v in sg_list])
+sg_head = (gx / 54)**2 + (gy / 62)**2 + (gz / 50)**2 < 1
+sg_rng = np.random.default_rng(2)
+sg_pair = np.stack([np.round(np.abs(8000 * sg_head * np.interp(sg_b1, sg_list, sg_sig[:, i])
+                                    + sg_rng.normal(0, 4, sg_b1.shape))) for i in (0, 1)], axis=-1)
+save('u_sign_pair', sg_pair.astype(np.int16))
+sg_order = np.argsort(sa_I[:np.argmin(sa_I) + 1])
+sg_mask = P.restore_sign(sg_pair[..., 0], sg_pair[..., 1], np.full(3, 4.0),
+                         sa_I[sg_order], sa_B1[sg_order])[1]
+save('u_sign_mask', sg_mask)
 
 # robust combination (O'Brien 2014 background denoising, port of RobustCombination.m)
 def robust_combination(uni, inv1, inv2, mf):
@@ -254,26 +280,25 @@ save('v_uncorr_T1_s', uncorr)
 mask = P.brain_mask(inv2)
 save('v_mask', mask)
 
-# ---- SA2RAGE ratio -> relative B1 (lowres), pre/post gaussian, then resampled ----
+# ---- SA2RAGE ratio, smoothed by the signal -> relative B1 (lowres), then resampled ----
 B1v, Iv = M.sa2rage_lookuptable(SA['TR'], SA['TIs'], SA['FlipDegrees'],
                                 SA['NZslices'], SA['TRFLASH'], SA['averageT1'])
-order = np.argsort(Iv)
+order = np.argsort(Iv[:np.argmin(Iv) + 1])
 Iv_s, B1v_s = Iv[order], B1v[order]
 S_a, S_b = sa_vol[..., 0], sa_vol[..., 1]
+S_a, _ = P.restore_sign(S_a, S_b, np.full(3, 5.0), Iv_s, B1v_s)   # nothing to put back here
 with np.errstate(divide='ignore', invalid='ignore'):
-    ratio_low = S_a / S_b
+    ratio_low = gaussian_filter(S_a * S_b, 1.0) / gaussian_filter(S_b * S_b, 1.0)         # f64 gaussian
 b1_low = np.interp(ratio_low, Iv_s, B1v_s, left=np.nan, right=np.nan)
 sa_mask = S_b > 0.15 * np.percentile(S_b[S_b > 0], 99)
 # mirror pipeline.py exactly: f64 gaussian, cast to f32 only at the resample input
 b1_low_f = np.where(np.isfinite(b1_low), b1_low, np.nanmedian(b1_low[sa_mask]))   # f64
-b1_low_f = gaussian_filter(b1_low_f, 1.0)                                          # f64 gaussian
 save('v_b1_lowres_post_gauss', b1_low_f.astype(np.float32))                        # resample input
 uni_img = nib.Nifti1Image(uni.astype(np.float32), MP_AFF)
 B1_sa_mp = P.resample_to(nib.Nifti1Image(b1_low_f.astype(np.float32), SA_AFF), uni_img, order=1)
 save('v_b1_resampled_mp', B1_sa_mp)
 
 ratio_f = np.where(np.isfinite(ratio_low), ratio_low, np.nanmedian(ratio_low[sa_mask]))  # f64
-ratio_f = gaussian_filter(ratio_f, 1.0)                                                   # f64 gaussian
 ratio_mp = P.resample_to(nib.Nifti1Image(ratio_f.astype(np.float32), SA_AFF), uni_img, order=1)
 ratio_mp[~mask] = 0
 save('v_ratio_resampled_mp', ratio_mp)
