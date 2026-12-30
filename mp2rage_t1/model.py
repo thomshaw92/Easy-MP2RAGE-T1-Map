@@ -280,7 +280,7 @@ def level_b1(t1, b1, slope):
 
 
 def t1b1_correct(uni_img, sa2rage_ratio, mp2rage, sa2rage, brain=None,
-                 inversion_efficiency=0.96, n_iter=3, t1_b1_slope=0.0):
+                 inversion_efficiency=0.96, n_iter=3, t1_b1_slope=0.0, b1_scale=1.0):
     """B1-corrected T1 from a UNI image and a SA2RAGE ratio image.
 
     uni_img       : MP2RAGE UNI (0..4095 DICOM), MP2RAGE grid
@@ -289,6 +289,7 @@ def t1b1_correct(uni_img, sa2rage_ratio, mp2rage, sa2rage, brain=None,
                        (sa2rage additionally averageT1)
     brain         : optional mask (nonzero where to compute)
     t1_b1_slope   : slope of T1 on B1 to take out, ms per 0.1 of B1 (see level_b1)
+    b1_scale      : the MP2RAGE's transmitter voltage over the SA2RAGE's
 
     Returns dict with 'T1' [ms], 'B1' [relative, 1.0=nominal] and
     'MP2RAGEcorr' (0..4095).
@@ -345,10 +346,10 @@ def t1b1_correct(uni_img, sa2rage_ratio, mp2rage, sa2rage, brain=None,
         b = fB1(np.column_stack([T1temp[idx], Sa2_filled[idx]]))
         b[np.isnan(b)] = 2.0
         B1temp[idx] = b
-        t = fT1(np.column_stack([B1temp[idx], MP2RAGEimg[idx]]))
+        t = fT1(np.column_stack([B1temp[idx] * b1_scale, MP2RAGEimg[idx]]))
         t[np.isnan(t)] = 4.0
         T1temp[idx] = t
-    T1temp[idx] = level_b1(T1temp[idx], B1temp[idx], t1_b1_slope)
+    T1temp[idx] = level_b1(T1temp[idx], B1temp[idx] * b1_scale, t1_b1_slope)
 
     # ---- corrected UNI and unit scaling --------------------------------
     I, T = mp2rage_lookuptable(mp2rage['TR'], mp2rage['TIs'],
@@ -361,7 +362,7 @@ def t1b1_correct(uni_img, sa2rage_ratio, mp2rage, sa2rage, brain=None,
 
     return {
         'T1': T1temp * 1000.0,     # ms
-        'B1': B1temp,              # relative (1.0 = nominal)
+        'B1': B1temp,              # relative (1.0 = nominal), as scanned
         'MP2RAGEcorr': MP2RAGEcorr,
     }
 

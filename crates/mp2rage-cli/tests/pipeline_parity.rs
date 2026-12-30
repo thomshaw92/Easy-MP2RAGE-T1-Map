@@ -39,10 +39,24 @@ fn assert_close(name: &str, got: &Array3<f64>, want: &Array3<f64>, rtol: f64, at
 }
 
 fn mp() -> Mp2rageParams {
-    Mp2rageParams { tr: 4.3, tis: (0.840, 2.370), flip: (5.0, 6.0), nz: (64.0, 128.0), flash_tr: 7.0e-3, inv_eff: 0.96, t1_b1_slope: 0.0 }
+    Mp2rageParams { tr: 4.3, tis: (0.840, 2.370), flip: (5.0, 6.0), nz: (64.0, 128.0), flash_tr: 7.0e-3, inv_eff: 0.96, t1_b1_slope: 0.0, b1_scale: 1.0 }
 }
 fn sa() -> Sa2rageParams {
     Sa2rageParams { tr: 2.4, tis: (0.150, 1.500), flip: (6.0, 6.0), nz: (24.0, 24.0), flash_tr: 5.0e-3, average_t1: 1.5 }
+}
+
+#[test]
+fn b1_factor_scales_the_map() {
+    let [uni, inv2, b1] = ["UNI", "INV2", "B1map_tfl"].map(|n| read_nifti(&phantom(&format!("phantom_{n}.nii.gz"))).unwrap());
+    let go = |stored: f64, b1_scale: f64| {
+        let p = Mp2rageParams { b1_scale, ..mp() };
+        run_b1map(&uni.to_array3(), Some(&inv2.to_array3()), &b1.to_array3().mapv(|v| v * stored), &uni.affine, &b1.affine,
+                  "tfl", 80.0, &p, false, false).unwrap()
+    };
+    let (same, other) = (go(1.0, 1.0), go(1.25, 0.8));
+    assert_close("B1", &other.b1, &same.b1, 1e-6, 1e-9);
+    assert_close("T1", &other.t1_corr, &same.t1_corr, 1e-5, 1e-3);
+    assert!(mp().b1_scale == 1.0 && go(1.25, 1.0).t1_corr != same.t1_corr);
 }
 
 #[test]

@@ -184,7 +184,7 @@ def run(inputs, output, *, trflash_ms=None, inv_eff=0.96, t1_b1_slope=0.0,
         sa2rage_fa=None, sa2rage_nz=None, sa2rage_avgt1=None, b0=None,
         sa2rage_trflash_ms=None, sa2rage_keep_sign=False,
         mp2rage_slices=None, mp2rage_tis=None, mp2rage_fa=None, mp2rage_nz=None,
-        b1_map=None, b1_map_type='tfl', b1_ref_angle=None,
+        b1_map=None, b1_map_type='tfl', b1_ref_angle=None, b1_scale=None,
         subject=None, keep_uncorrected=True, fallback_uncorrected=False,
         denoise_uni=False, extend_fov=False,
         qc=False, work_dir=None, log=print):
@@ -228,10 +228,16 @@ def run(inputs, output, *, trflash_ms=None, inv_eff=0.96, t1_b1_slope=0.0,
     log(f"  B1 source: {'SA2RAGE' if b1_mode == 'sa2rage' else 'B1 map'}")
     b1_path = b1_map or (sa_recs[0] if b1_mode == 'sa2rage' else by['tfl_famap'])['path']
     volts, b1_volts = dio.ref_voltage(by['uni']['path']), dio.ref_voltage(b1_path)
-    if volts and b1_volts and abs(b1_volts / volts - 1) > 0.02:
-        log(f"  WARNING: the MP2RAGE was scanned at a reference voltage of {volts:g} V and the B1 scan at "
-            f"{b1_volts:g} V. B1 is not corrected for this, so it is {abs(b1_volts / volts - 1):.0%} too "
-            f"{'high' if b1_volts > volts else 'low'} for the MP2RAGE.")
+    if b1_scale is None and not (volts and b1_volts):
+        log("  WARNING: the headers do not give the reference voltage (TxRefAmp) of both the MP2RAGE and "
+            "the B1 scan, so it is taken to be the same. If it is not, give --b1-scale.")
+    elif b1_scale is None:
+        b1_scale = volts / b1_volts
+        log(f"  B1 is multiplied by {b1_scale:.3f}: the MP2RAGE was scanned at a reference voltage of "
+            f"{volts:g} V and the B1 scan at {b1_volts:g} V")
+    b1_scale = 1.0 if b1_scale is None else b1_scale
+    if not b1_scale > 0:
+        raise SystemExit("--b1-scale must be above 0.")
     if extend_fov and b1_mode == 'sa2rage':
         log("  (--b1-extend-fov ignored: it applies to the B1-map source only)")
 
@@ -362,7 +368,7 @@ def run(inputs, output, *, trflash_ms=None, inv_eff=0.96, t1_b1_slope=0.0,
 
         b1_low_f = np.where(np.isfinite(b1_low), b1_low, np.nanmedian(b1_low[sa_mask]))
         B1_out = resample_to(nib.Nifti1Image(b1_low_f.astype(np.float32), sa_img.affine),
-                             uni_img, order=1)
+                             uni_img, order=1) * b1_scale
         B1_out[~mask] = np.nan
 
         # ---- 6. B1-corrected T1 (iterative SA2RAGE correction) ------------
@@ -376,16 +382,19 @@ def run(inputs, output, *, trflash_ms=None, inv_eff=0.96, t1_b1_slope=0.0,
             log(f"  WARNING: {outside.sum()} brain voxels are outside the SA2RAGE's field of view")
 
         res = mp.t1b1_correct(uni, ratio_mp, MP, SA, brain=mask.astype(float),
-                              inversion_efficiency=inv_eff, n_iter=3,
+                              inversion_efficiency=inv_eff, n_iter=3, b1_scale=b1_scale,
                               t1_b1_slope=t1_b1_slope)
         T1c, B1c, UNIc = res['T1'], res['B1'], res['MP2RAGEcorr']
         noncoverged = (B1c >= 1.9) | (B1c <= 0.05) | np.isclose(T1c, 4000.0, atol=2.0)
+        B1c = B1c * b1_scale
 
         # ---- 7. optional tfl B1 cross-check -------------------------------
         if 'tfl_famap' in by:
             tfl_img = _load_series(by['tfl_famap'], workdir, 'tfl')
             rel = _b1_to_relative(tfl_img.get_fdata(), 'tfl',
                                   dio.ref_angle(by['tfl_famap']['path'], b1_ref_angle)[0])
+            tfl_volts = dio.ref_voltage(by['tfl_famap']['path'])
+            rel = rel * (volts / tfl_volts if volts and tfl_volts else 1.0)
             B1_tfl = resample_to(nib.Nifti1Image(_smooth_b1(rel), tfl_img.affine), uni_img, order=1)
             B1_tfl[~mask] = np.nan
             both = mask & np.isfinite(B1_out) & np.isfinite(B1_tfl) & (B1_out > 0.2) & (B1_tfl > 0.2)
@@ -402,7 +411,7 @@ def run(inputs, output, *, trflash_ms=None, inv_eff=0.96, t1_b1_slope=0.0,
             b1_img = _load_series(rec, workdir, 'b1map')
             b1_src = os.path.abspath(rec['path'])
         b1_ref_angle, ref_from = dio.ref_angle(b1_src, b1_ref_angle)
-        rel = _b1_to_relative(b1_img.get_fdata(), b1_map_type, b1_ref_angle)
+        rel = b1_scale * _b1_to_relative(b1_img.get_fdata(), b1_map_type, b1_ref_angle)
         log(f"  B1 map: {os.path.basename(b1_src)}  type={b1_map_type}"
             + (f" ref={b1_ref_angle:g}deg ({ref_from})" if b1_map_type == 'tfl' else ""))
         if b1_map_type == 'tfl' and ref_from == 'assumed':
@@ -477,6 +486,7 @@ def run(inputs, output, *, trflash_ms=None, inv_eff=0.96, t1_b1_slope=0.0,
                        if len(sa_recs) == 2 else {})),
         mp2rage=MP,
         inversion_efficiency=inv_eff,
+        b1_voltage_factor=b1_scale,
         t1_b1_slope_ms_per_tenth=t1_b1_slope,
         trflash_supplied_ms=trflash_ms,
         notes=[

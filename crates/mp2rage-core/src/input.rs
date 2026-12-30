@@ -74,6 +74,9 @@ impl Mp2rageParams {
         if !(self.inv_eff > 0.0 && self.inv_eff <= 1.0) {
             return Err("Enter an inversion efficiency above 0 and at most 1.".into());
         }
+        if !(self.b1_scale > 0.0 && self.b1_scale.is_finite()) {
+            return Err("Enter a B1 factor above 0.".into());
+        }
         Ok(())
     }
 }

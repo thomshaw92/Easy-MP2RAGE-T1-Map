@@ -16,6 +16,7 @@ keywords:
   - B1 mapping
 license: GPL-3.0-or-later
 repository-code: "https://github.com/thomshaw92/Easy-MP2RAGE-T1-Map"
+doi: 10.5281/zenodo.25808802
 references:
   - type: article
     authors:

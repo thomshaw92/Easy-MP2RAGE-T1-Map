@@ -293,6 +293,13 @@ function b1Angle(f) {
   const fa = f.flip || parseFloat(sidecar(f)?.FlipAngle);
   return fa >= 45 ? fa : null;
 }
+// B1 holds at the transmitter's reference voltage of its own scan. This factor takes it to the MP2RAGE's.
+function b1Factor() {
+  const [volts, b1Volts] = [byRole('UNI'), byRole('SA2RAGE') || byRole('B1 map')].map((f) => f && (f.volts || parseFloat(sidecar(f)?.TxRefAmp)));
+  if (!(volts > 0 && b1Volts > 0)) return { factor: 1, text: 'The data do not give the reference voltage of both the MP2RAGE and the B1 scan, so it is taken to be the same' };
+  const factor = volts / b1Volts;
+  return { factor, text: `B1 is multiplied by ${factor.toFixed(3)}: the MP2RAGE was scanned at a reference voltage of ${volts} V and the B1 scan at ${b1Volts} V` };
+}
 // Non-distortion-corrected? ImageType has ND and no DIS2D/DIS3D; else name ends _ND.
 function isNonDistCorrected(f) {
   const t = imageTypeTokens(f);
@@ -331,11 +338,6 @@ function renderWarnings() {
   const b1 = byRole('B1 map');
   if (b1 && !byRole('SA2RAGE') && $('#taskSel').value === 't1' && $('#b1_type').value === 'tfl' && !('b1_refangle' in state.typed) && !b1Angle(b1))
     msgs.push(`The header of “${esc(b1.name)}” does not give its nominal flip angle, so a <b>ref flip of 80°</b> is assumed. Check it against your protocol.`);
-  // B1 holds at the reference voltage of its own scan
-  const [volts, b1Volts] = [byRole('UNI'), byRole('SA2RAGE') || b1].map((f) => f && (f.volts || parseFloat(sidecar(f)?.TxRefAmp)));
-  const off = b1Volts / volts - 1;
-  if ($('#taskSel').value === 't1' && Math.abs(off) > 0.02 && Number.isFinite(off))
-    msgs.push(`The MP2RAGE was scanned at a reference voltage of ${volts} V and the B1 scan at ${b1Volts} V. B1 is not corrected for this, so it is <b>${Math.abs(100 * off).toFixed(0)}% too ${off > 0 ? 'high' : 'low'}</b> for the MP2RAGE.`);
   box.innerHTML = msgs.map((m) => `<div>⚠ ${m}</div>`).join('');
   box.style.display = msgs.length ? 'block' : 'none';
 }
@@ -687,7 +689,7 @@ $('#run').onclick = async () => {
     inputs: Object.fromEntries(Object.entries(inputs).filter(([, f]) => f).map(([role, f]) => [role, f.name])),
     mp2rage: denoise ? undefined : mpParams(), mp2rage_source: denoise ? undefined : sourceText(),
     sa2rage: mode === 'sa2rage' ? saParams() : undefined, sa2rage_source: mode === 'sa2rage' ? sourceText('sa_') : undefined,
-    t1_b1_slope_ms_per_tenth: num('#t1slope'),
+    t1_b1_slope_ms_per_tenth: num('#t1slope'), b1_voltage_factor: denoise ? undefined : b1Factor().factor,
     b1_map_type: b1map ? type : undefined,
     b1_reference_angle_deg: b1map && type === 'tfl' ? num('#b1_refangle') : undefined,
     extend_b1_fov: b1map ? $('#extendFov').checked : undefined,
@@ -730,8 +732,10 @@ $('#run').onclick = async () => {
 
   log(`\n▶ ${task === 'b1only' ? 'SA2RAGE → B1 map' : mode + ' correction'} …`);
   if (task === 't1' && num('#t1slope')) log(`  T1's slope on B1: ${num('#t1slope')} ms per 0.1 of B1 is taken out`);
+  const { factor, text } = b1Factor();
+  log(`  ${text}`);
   const inv2Copy = inv2 ? inv2.data.slice() : new Float32Array(); // empty: mask from the UNI
-  const msg = { mode, uni: uniCopy, inv2: inv2Copy, dims: Uint32Array.from(dims), uniAff: uni.affine, mp: Float64Array.from(mpParams()) };
+  const msg = { mode, uni: uniCopy, inv2: inv2Copy, dims: Uint32Array.from(dims), uniAff: uni.affine, mp: Float64Array.from([...mpParams(), factor]) };
   msg.fallback = $('#fallbackUncorr') ? $('#fallbackUncorr').checked : false;
   const transfer = [uniCopy.buffer, inv2Copy.buffer];
   if (mode === 'sa2rage') {

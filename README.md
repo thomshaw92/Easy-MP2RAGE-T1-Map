@@ -164,9 +164,10 @@ Tests:
   MP2RAGE images over the non-corrected _ND versions. The web app flags both.
 - A SA2RAGE is its two images, in one DICOM series or two. The B1 map that the
   scanner makes from them is not used.
-- B1 holds at the reference voltage of its own scan (TxRefAmp). If the MP2RAGE was
-  scanned at another, the page and the Python tool give the difference in a warning
-  and do not correct it.
+- B1 holds at the reference voltage of its own scan (TxRefAmp). The page and the Python
+  tool read it from the headers or sidecars and multiply B1 by the MP2RAGE's voltage over
+  the B1 scan's. The B1 map they save is the MP2RAGE's. Without both voltages the factor
+  is 1. In Python and Rust, --b1-scale sets it.
 - Use the plain UNI, not UNI-DEN, as the input to correction if you have it.
   Voxels where the B1 fit does not converge, brain outside the B1 source's field of
   view, and T1 below 0.5 s are left as 0.
@@ -179,6 +180,7 @@ publishes it. See docs/DEPLOY.md.
 
 ## License
 
-GPL-3.0-or-later. Please cite Marques 2010 (NeuroImage), Marques and Gruetter
+GPL-3.0-or-later. Please cite this software (https://doi.org/10.5281/zenodo.25808802),
+Marques 2010 (NeuroImage), Marques and Gruetter
 2013 (PLoS ONE), Eggenschwiler 2012 (MRM) and O'Brien 2014 (PLoS ONE). See
 CITATION.cff.

@@ -85,6 +85,7 @@ fn mp_params() -> Mp2rageParams {
         flash_tr: 7.0e-3,
         inv_eff: 0.96,
         t1_b1_slope: 0.0,
+        b1_scale: 1.0,
     }
 }
 
@@ -114,6 +115,35 @@ fn linspace(a: f64, b: f64, n: usize) -> Vec<f64> {
 // amplifies ULP noise, so use a small relative tolerance.
 const RTOL: f64 = 1e-9;
 const ATOL: f64 = 1e-11;
+
+#[test]
+fn b1_scanned_at_another_voltage() {
+    let (mp, sa) = (mp_params(), sa_params());
+    for scale in [0.8, 1.25] {
+        let at = [(0.7, 1.2), (0.85, 1.5), (0.95, 1.2), (0.95, 1.9)]; // B1 of the MP2RAGE, T1 in s
+        let vol = |f: &dyn Fn(f64, f64) -> f64| Array3::from_shape_fn((5, 1, 1), |(i, _, _)| if i < 4 { f(at[i].0, at[i].1) } else { 0.0 });
+        let uni = vol(&|b, t| {
+            let (a, c) = model::mprage_signal(mp.tr, mp.tis, mp.nz, mp.flash_tr, (mp.flip.0 * b, mp.flip.1 * b), &[t], mp.inv_eff);
+            4095.0 * (a[0] * c[0] / (a[0] * a[0] + c[0] * c[0]) + 0.5)
+        });
+        let ratio = vol(&|b, t| {
+            let b = b / scale;
+            let sat = -(b * std::f64::consts::FRAC_PI_2).cos();
+            let (a, c) = model::mprage_signal(sa.tr, sa.tis, sa.nz, sa.flash_tr, (sa.flip.0 * b, sa.flip.1 * b), &[t], sat);
+            a[0] / c[0]
+        });
+        let brain = uni.mapv(|v| v > 0.0);
+        let t1 = |b1_scale| {
+            let p = Mp2rageParams { b1_scale, ..mp_params() };
+            correct::t1b1_correct(&uni, &ratio, &p, &sa, &brain, 3).unwrap().t1_ms
+        };
+        let (new, as_scanned) = (t1(scale), t1(1.0));
+        for (i, (b, t)) in at.iter().enumerate() {
+            assert!((new[[i, 0, 0]] - 1000.0 * t).abs() < 12.0, "B1 {b}: {} for {t} s", new[[i, 0, 0]]);
+            assert!((as_scanned[[i, 0, 0]] - 1000.0 * t).abs() > 40.0, "B1 {b}: {} as scanned", as_scanned[[i, 0, 0]]);
+        }
+    }
+}
 
 #[test]
 fn mprage_signal_matches() {

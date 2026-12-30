@@ -70,6 +70,9 @@ def build_parser():
     gb.add_argument('--b1-ref-angle', type=float, default=None, metavar='DEG',
                     help="Nominal prep flip angle for --b1-map-type tfl. If omitted, the "
                          "FlipAngle in the map's header or sidecar, or 80.")
+    gb.add_argument('--b1-scale', type=float, default=None, metavar='FACTOR',
+                    help="The MP2RAGE's reference voltage over the B1 scan's: B1 is multiplied "
+                         "by it. If omitted, from TxRefAmp in their headers or sidecars, or 1.")
     gb.add_argument('--b1-extend-fov', action='store_true',
                     help="Fill brain voxels that fell outside the measured B1-map "
                          "FOV with a smooth degree-3 polynomial fit (clamped to "
@@ -133,7 +136,7 @@ def main(argv=None):
         mp2rage_slices=args.mp2rage_slices, mp2rage_tis=args.mp2rage_tis,
         mp2rage_fa=args.mp2rage_fa, mp2rage_nz=args.mp2rage_nz,
         b1_map=args.b1_map, b1_map_type=args.b1_map_type,
-        b1_ref_angle=args.b1_ref_angle,
+        b1_ref_angle=args.b1_ref_angle, b1_scale=args.b1_scale,
         subject=args.subject, keep_uncorrected=not args.no_uncorrected,
         fallback_uncorrected=args.fallback_uncorrected,
         denoise_uni=args.denoise_uni, extend_fov=args.b1_extend_fov,

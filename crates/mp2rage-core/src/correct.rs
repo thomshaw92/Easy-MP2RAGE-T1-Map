@@ -102,7 +102,7 @@ fn build_sa2rage_b1_lookup(sa: &Sa2rageParams, b1_vector: &[f64]) -> (Vec<f64>, 
     (t1_vector, sa_vector, b1matrix)
 }
 
-/// Result of a B1 correction: T1 [ms], relative B1, corrected UNI (0..4095).
+/// Result of a B1 correction: T1 [ms], relative B1 as scanned, corrected UNI (0..4095).
 pub struct CorrResult {
     pub t1_ms: Array3<f64>,
     pub b1: Array3<f64>,
@@ -173,7 +173,7 @@ pub fn t1b1_correct(
                 b = 2.0;
             }
             b1temp[idx] = b;
-            let mut t = rgi2(&b1_vector, &mp2rage_vector, &t1matrix, b1temp[idx], mp2rage_img[idx], f64::NAN);
+            let mut t = rgi2(&b1_vector, &mp2rage_vector, &t1matrix, b1temp[idx] * mp.b1_scale, mp2rage_img[idx], f64::NAN);
             if t.is_nan() {
                 t = 4.0;
             }
@@ -182,7 +182,7 @@ pub fn t1b1_correct(
     }
     for (idx, &a) in active.indexed_iter() {
         if a {
-            t1temp[idx] = level_b1(t1temp[idx], b1temp[idx], mp.t1_b1_slope);
+            t1temp[idx] = level_b1(t1temp[idx], b1temp[idx] * mp.b1_scale, mp.t1_b1_slope);
         }
     }
 

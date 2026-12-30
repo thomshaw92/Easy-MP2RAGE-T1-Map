@@ -190,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "mp2rage-cli"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "flate2",
  "mp2rage-core",
@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "mp2rage-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "nalgebra",
  "ndarray",
@@ -209,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "mp2rage-wasm"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "mp2rage-core",
  "ndarray",

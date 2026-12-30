@@ -16,7 +16,7 @@ use crate::Affine;
 
 pub struct Outputs {
     pub t1_corr: Array3<f64>,   // B1-corrected T1 (ms), 0 outside mask / non-converged
-    pub b1: Array3<f64>,        // relative B1 on the MP2RAGE grid (0 outside mask)
+    pub b1: Array3<f64>,        // relative B1 for the MP2RAGE, on its grid (0 outside mask)
     pub t1_uncorr: Array3<f64>, // uncorrected T1 (ms)
     pub uni_corr: Array3<f64>,  // B1-corrected UNI (0..4095)
     pub mask: Array3<bool>,
@@ -200,7 +200,7 @@ pub fn run_sa2rage(
             t1_corr[idx] = if fallback_uncorrected { t1_uncorr[idx] } else { 0.0 };
         }
     }
-    let b1 = b1_out.mapv(|v| if v.is_nan() { 0.0 } else { v });
+    let b1 = b1_out.mapv(|v| if v.is_nan() { 0.0 } else { v * mp.b1_scale });
 
     Ok(Outputs { t1_corr, b1, t1_uncorr, uni_corr: res.uni_corr, mask, sign_voxels })
 }
@@ -227,8 +227,8 @@ pub fn run_b1map(
     let mask = input_mask(uni, inv2)?;
     let t1_uncorr = uncorrected_t1_ms(uni, mp, &mask)?;
 
-    // to relative B1
-    let rel = b1_map.mapv(|v| match kind {
+    // to relative B1, at the MP2RAGE's transmitter voltage
+    let rel = b1_map.mapv(|v| mp.b1_scale * match kind {
         "tfl" => v / 10.0 / ref_angle,
         "percent" => v / 100.0,
         _ => v, // "relative"

@@ -170,7 +170,7 @@ def test_time_between_pulses_and_counts():
         assert params(wrong)[:2] == (0.007, 'assumed')
     log = run(field(0.98))[1]
     assert '7.0 ms is assumed' in log and '5.0 ms between pulses (--sa2rage-trflash)' in log
-    log = run(field(0.98), uni_json=dict(RepetitionTimeExcitation=0.0068), sa2rage_trflash_ms=4.9,
+    log = run(field(0.98), uni_json=dict(RepetitionTimeExcitation=0.0068), sa2rage_trflash_ms=4.9, b1_scale=1,
               sa2rage_tr=2.4, sa2rage_td1=0.15, sa2rage_td2=1.5, sa2rage_fa=(6, 6))[1]
     assert 'WARNING' not in log and '6.80ms (sidecar)' in log and '4.90ms' in log
     try:
@@ -273,12 +273,31 @@ def test_short_t1():
     assert all(t == 4000 or abs(t - true) < 25 for t, true in zip(t1, (450, 480, 520, 600))) and t1[3] < 700
 
 
-def test_voltage_warning():
-    """B1 holds at the reference voltage of its own scan."""
-    for volts, said in ((None, False), (221, False), (250, '14% too high'), (187, '15% too low')):
-        change = lambda f: f['sa'][1].update(TxRefAmp=volts)
-        log = run(field(0.98), uni_json=dict(TxRefAmp=220), change=change)[1]
-        assert ('reference voltage' in log) == bool(said) and (said or '') in log
+def test_voltage():
+    """B1 holds at the transmitter voltage of its own scan."""
+    b1 = field(0.98)
+    for volts in (250, 187):
+        pair = signals(SA, b1 * volts / 220, 1.5, lambda b: -np.cos(b * np.pi / 2))
+
+        def change(files):
+            files['sa'][1].update(TxRefAmp=volts)
+            files['sa'][0][:] = np.stack([np.abs(8000 * HEAD * s) for s in pair], -1)
+        (new, log, _), (as_scanned, _, _) = (run(b1, uni_json=dict(TxRefAmp=220), change=change, **options)
+                                             for options in ({}, dict(b1_scale=1)))
+        off = [np.nanmedian(np.abs(r['t1_corrected'] - 1500)[HEAD]) for r in (new, as_scanned)]
+        print(f"  B1 scan at {volts} V, MP2RAGE at 220 V: T1 off by {off[1]:.0f} ms as scanned, {off[0]:.0f} ms now")
+        assert off[0] < 6 and off[1] > 40 and f'multiplied by {220 / volts:.3f}' in log
+        assert np.nanmax(np.abs(new['b1'] - b1)[HEAD]) < 0.04
+        assert new['params']['b1_voltage_factor'] == 220 / volts and as_scanned['params']['b1_voltage_factor'] == 1
+
+        with tempfile.TemporaryDirectory() as d:        # the same from a B1 map
+            nib.save(nib.Nifti1Image((100 * b1 * volts / 220 * HEAD).astype(np.float32), np.diag([4.0, 4, 4, 1])), d + '/b1.nii.gz')
+            with open(d + '/b1.json', 'w') as f:
+                json.dump(dict(TxRefAmp=volts), f)
+            res = run(b1, uni_json=dict(TxRefAmp=220), b1_map=d + '/b1.nii.gz', b1_map_type='percent')[0]
+        assert np.nanmedian(np.abs(res['t1_corrected'] - 1500)[HEAD]) < 6
+        assert abs(np.nanmedian((res['b1'] / b1)[HEAD]) - 1) < 0.01
+    assert 'headers do not give the reference voltage' in run(b1)[1]
 
 
 def test_sa2rage_or_b1_map():
