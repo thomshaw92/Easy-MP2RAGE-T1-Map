@@ -1,4 +1,4 @@
-//! O'Brien et al. 2014 robust combination — removes the strong background noise
+//! O'Brien et al. 2014 robust combination: removes the strong background noise
 //! from an MP2RAGE UNI, producing a "UNI-DEN". Port of Marques' RobustCombination.m.
 //!
 //! Needs INV1, INV2 and the UNI. `mf` is the noise regularization multiplier

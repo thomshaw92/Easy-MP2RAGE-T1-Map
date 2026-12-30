@@ -1,11 +1,11 @@
-# Easy MP2RAGE T1 Map — in-browser app
+# Easy MP2RAGE T1 Map: in-browser app
 
 A static single-page app that runs the MP2RAGE/SA2RAGE T1-mapping pipeline
 **entirely in your browser** via the Rust core compiled to WebAssembly. Drag in
 NIfTI files, assign roles, compute, preview, and download. **Your images are
 never uploaded** and there is no processing backend. (The hosted page loads
-Google Analytics 4, which reports anonymous page views only — never your images
-or results. Delete the GA `<script>` in `index.html` to self-host without it.)
+Google Analytics 4, which reports anonymous page views and interactions, never
+your images or results. Delete the GA `<script>` in `index.html` to self-host without it.)
 
 ## Build the WASM, then run
 
@@ -21,7 +21,8 @@ python3 -m http.server 8000
 
 Then drag in **UNI**, **INV2**, and either a **SA2RAGE** (2-volume) or a
 **B1 map**. Roles are guessed from filenames and editable. Set the sequence
-parameters (7T/3T presets provided; dcm2niix `.json` sidecars auto-fill TI/FA/TR),
+parameters (7T/3T presets provided; `.json` sidecars fill in what they hold and
+the rest is listed as assumed),
 click **Compute T1 map**, preview the result, and download the outputs
 (`T1map.nii.gz`, `B1map.nii.gz`, uncorrected T1, corrected UNI, `parameters.json`).
 
@@ -31,15 +32,20 @@ click **Compute T1 map**, preview the result, and download the outputs
 |------|------|
 | `index.html` | layout + styles |
 | `js/app.js` | drag-drop, role assignment, params, orchestration, canvas viewer, downloads |
+| `js/params.js` | which sidecar goes with which image, checks of the values (from github.com/neurodesk/webapps) |
+| `js/bids.js` | lists the subjects and sessions of a BIDS dataset and matches their files |
 | `js/nifti.js` | NIfTI-1 read/write in JS (mirrors the Rust I/O; validated against golden) |
 | `js/worker.js` | Web Worker that runs the WASM core off the UI thread |
 | `wasm/` | `wasm-pack` output (built by `tools/build_wasm.sh`; gitignored) |
-| `test/e2e_node.mjs` | headless check: nifti.js → WASM → nifti.js reproduces the Python golden |
+| `test/e2e_node.mjs` | headless check: nifti.js → worker.js and WASM → nifti.js reproduces the Python golden |
+| `test/bids_test.mjs`, `test/params_test.mjs` | the BIDS index; the sidecars and checks |
 
 ## Validate headlessly
 
 ```bash
 node web/test/e2e_node.mjs   # after tools/build_wasm.sh
+node web/test/bids_test.mjs
+node web/test/params_test.mjs
 ```
 
 ## Notes

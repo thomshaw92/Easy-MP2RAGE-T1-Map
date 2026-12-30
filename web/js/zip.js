@@ -1,4 +1,4 @@
-// Minimal store-only (no compression) ZIP writer — dependency-free, CSP-safe.
+// Minimal store-only (no compression) ZIP writer: dependency-free, CSP-safe.
 // Enough to bundle a derived DICOM series for download.
 
 const CRC_TABLE = (() => {

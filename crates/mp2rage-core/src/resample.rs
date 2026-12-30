@@ -1,4 +1,4 @@
-//! Affine resampling — port of the Python `resample_to`
+//! Affine resampling: port of the Python `resample_to`
 //! (`scipy.ndimage.map_coordinates`, order=1, mode='constant').
 //!
 //! Matches Python's dtype path: the affine `inv(src)@tgt` and the sampling

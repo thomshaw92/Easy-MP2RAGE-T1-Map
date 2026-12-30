@@ -1,9 +1,12 @@
 name: CI
 
+# Pushes to main: deploy-pages.yml runs these tests before it publishes.
 on:
-  push:
-    branches: [main]
   pull_request: {}
+  workflow_call: {}
+
+permissions:
+  contents: read
 
 jobs:
   native:
@@ -26,6 +29,17 @@ jobs:
       - name: WASM build check (wasm32-unknown-unknown)
         run: cargo build --release -p mp2rage-wasm --target wasm32-unknown-unknown
 
+  python:
+    name: Python tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e . pytest
+      - run: python -m pytest tests
+
   web-e2e:
     name: In-browser data path (WASM in Node)
     runs-on: ubuntu-latest
@@ -44,5 +58,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - name: nifti.js -> WASM -> nifti.js reproduces the golden
+      - name: nifti.js -> worker.js + WASM -> nifti.js reproduces the golden
         run: node web/test/e2e_node.mjs
+      - name: BIDS index, sidecars and checks
+        run: node web/test/bids_test.mjs && node web/test/params_test.mjs

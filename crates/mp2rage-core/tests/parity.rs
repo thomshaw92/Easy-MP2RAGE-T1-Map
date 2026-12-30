@@ -127,9 +127,19 @@ fn mprage_signal_matches() {
 #[test]
 fn mp2rage_lookuptable_matches() {
     let p = mp_params();
-    let (i, t) = model::mp2rage_lookuptable(p.tr, p.tis, p.flip, p.nz, p.flash_tr, p.inv_eff);
+    let (i, t) = model::mp2rage_lookuptable(p.tr, p.tis, p.flip, p.nz, p.flash_tr, p.inv_eff).unwrap();
     assert_close("u_mp2rage_lut_I", &i, &load1("u_mp2rage_lut_I"), RTOL, ATOL);
     assert_close("u_mp2rage_lut_T", &t, &load1("u_mp2rage_lut_T"), RTOL, ATOL);
+}
+
+#[test]
+fn mp2rage_lookup_rejects_flat_and_non_finite_signals() {
+    let p = mp_params();
+    // A zero first signal gives constant UNI. Two zero signals give 0/0.
+    for flip in [(0.0, 6.0), (0.0, 0.0)] {
+        let error = model::mp2rage_lookuptable(p.tr, p.tis, flip, p.nz, p.flash_tr, p.inv_eff).unwrap_err();
+        assert!(error.contains("no usable falling branch"));
+    }
 }
 
 #[test]
@@ -152,7 +162,7 @@ fn pchip_matches() {
 #[test]
 fn interp_decreasing_matches() {
     let p = mp_params();
-    let (i, t) = model::mp2rage_lookuptable(p.tr, p.tis, p.flip, p.nz, p.flash_tr, p.inv_eff);
+    let (i, t) = model::mp2rage_lookuptable(p.tr, p.tis, p.flip, p.nz, p.flash_tr, p.inv_eff).unwrap();
     let q = linspace(-0.6, 0.6, 51);
     let out = interp::interp_decreasing(&i, &t, &q, f64::NAN, f64::NAN);
     assert_close("u_interp_dec_out", &out, &load1("u_interp_dec_out"), 1e-9, 1e-12);
@@ -196,6 +206,15 @@ fn morphology_matches() {
 }
 
 #[test]
+fn mask_reaches_the_edge_of_the_volume() {
+    // a head that goes on past the last slices, and one with no value around it
+    let head = Array3::from_shape_fn((16, 16, 12), |(i, j, _)| if (3..13).contains(&i) && (3..13).contains(&j) { 100.0 } else { 0.0 });
+    let m = mask::brain_mask(&head, 0.12);
+    assert!(m.indexed_iter().all(|(p, &v)| v == (head[p] > 0.0)));
+    assert_eq!(mask::brain_mask(&head.mapv(|v| if v > 0.0 { v } else { f64::NAN }), 0.12), m);
+}
+
+#[test]
 fn brain_mask_matches() {
     let inv2 = load3f64("v_inv2");
     let got = mask::brain_mask(&inv2, 0.12);
@@ -210,7 +229,7 @@ fn brain_mask_matches() {
 fn uncorrected_t1_matches() {
     let uni = load3f64("v_uni");
     let flat: Vec<f64> = uni.iter().copied().collect();
-    let got = model::t1_from_uni(&flat, &mp_params());
+    let got = model::t1_from_uni(&flat, &mp_params()).unwrap();
     let want = load3f64("v_uncorr_T1_s");
     assert_close("v_uncorr_T1_s", &got, want.as_slice().unwrap(), 1e-9, 1e-11);
 }
@@ -229,7 +248,7 @@ fn t1b1_correct_matches() {
     let uni = load3f64("v_uni");
     let ratio = load3f32("v_ratio_resampled_mp").mapv(|x| x as f64);
     let brain = load3bool("v_mask");
-    let res = correct::t1b1_correct(&uni, &ratio, &mp_params(), &sa_params(), &brain, 3);
+    let res = correct::t1b1_correct(&uni, &ratio, &mp_params(), &sa_params(), &brain, 3).unwrap();
     assert_close("v_corr_T1_ms", res.t1_ms.as_slice().unwrap(), load3f64("v_corr_T1_ms").as_slice().unwrap(), 1e-6, 1e-4);
     assert_close("v_corr_B1", res.b1.as_slice().unwrap(), load3f64("v_corr_B1").as_slice().unwrap(), 1e-6, 1e-6);
     assert_close("v_corr_UNI", res.uni_corr.as_slice().unwrap(), load3f64("v_corr_UNI").as_slice().unwrap(), 0.0, 0.0);
@@ -240,7 +259,7 @@ fn t1b1_correct_with_b1map_matches() {
     let uni = load3f64("v_uni");
     let b1 = load3f32("v_b1map_grid_mp").mapv(|x| if x.is_nan() { 0.0 } else { x as f64 });
     let brain = load3bool("v_mask");
-    let res = correct::t1b1_correct_with_b1map(&uni, &b1, &mp_params(), &brain);
+    let res = correct::t1b1_correct_with_b1map(&uni, &b1, &mp_params(), &brain).unwrap();
     assert_close("v_b1map_corr_T1_ms", res.t1_ms.as_slice().unwrap(), load3f64("v_b1map_corr_T1_ms").as_slice().unwrap(), 1e-6, 1e-4);
     assert_close("v_b1map_corr_UNI", res.uni_corr.as_slice().unwrap(), load3f64("v_b1map_corr_UNI").as_slice().unwrap(), 0.0, 0.0);
 }
@@ -263,8 +282,8 @@ fn slope_of_t1_on_b1() {
     let ratio = load3f32("v_ratio_resampled_mp").mapv(|x| x as f64);
     let b1 = load3f32("v_b1map_grid_mp").mapv(|x| if x.is_nan() { 0.0 } else { x as f64 });
     for (name, res, b1) in [
-        ("v_corr_T1_ms", correct::t1b1_correct(&uni, &ratio, &mp, &sa_params(), &brain, 3), load3f64("v_corr_B1")),
-        ("v_b1map_corr_T1_ms", correct::t1b1_correct_with_b1map(&uni, &b1, &mp, &brain), b1.clone()),
+        ("v_corr_T1_ms", correct::t1b1_correct(&uni, &ratio, &mp, &sa_params(), &brain, 3).unwrap(), load3f64("v_corr_B1")),
+        ("v_b1map_corr_T1_ms", correct::t1b1_correct_with_b1map(&uni, &b1, &mp, &brain).unwrap(), b1.clone()),
     ] {
         let t1 = load3f64(name);
         let want = Array3::from_shape_fn(t1.dim(), |i| {
@@ -272,7 +291,7 @@ fn slope_of_t1_on_b1() {
             t1[i] - 150.0 * (b1[i] - 1.0) * part
         });
         assert_close(name, res.t1_ms.as_slice().unwrap(), want.as_slice().unwrap(), 1e-6, 1e-4);
-        let back = model::t1_from_uni(res.uni_corr.as_slice().unwrap(), &mp);
+        let back = model::t1_from_uni(res.uni_corr.as_slice().unwrap(), &mp).unwrap();
         for (new, back) in res.t1_ms.iter().zip(back).filter(|(&t, _)| t > 700.0 && t < 2500.0) {
             assert!((1000.0 * back - new).abs() < 1.0, "{name}: {new} ms, {back} s from the corrected UNI");
         }
@@ -299,13 +318,13 @@ fn t1matrix_matches() {
     let mut got = Vec::new();
     for &b1 in &b1_vector {
         let flip = (p.flip.0 * b1, p.flip.1 * b1);
-        let (i, t) = model::mp2rage_lookuptable(p.tr, p.tis, flip, p.nz, p.flash_tr, p.inv_eff);
+        let (i, t) = model::mp2rage_lookuptable(p.tr, p.tis, flip, p.nz, p.flash_tr, p.inv_eff).unwrap();
         // np.interp(T1_vector, T, I) with NaN outside
         let row_i = model::interp_ascending(&t1_vector, &t, &i);
-        // pchip_safe(MP2RAGEmatrix_row, T1_vector, MP2RAGE_vector), NaN->4.0
+        // pchip_safe(MP2RAGEmatrix_row, T1_vector, MP2RAGE_vector), NaN->4.0 at the dark end
         let mut t1row = interp::pchip_safe(&row_i, &t1_vector, &mp2rage_vector);
-        for v in t1row.iter_mut() {
-            if v.is_nan() {
+        for (v, &u) in t1row.iter_mut().zip(&mp2rage_vector) {
+            if v.is_nan() && u < 0.3 {
                 *v = 4.0;
             }
         }
@@ -366,7 +385,78 @@ fn made_up(peak: f64, noise: f64) -> (Array3<f64>, Array3<f64>, [Array3<f64>; 2]
 
 fn run_made_up(head: &Array3<f64>, pair: &[Array3<f64>; 2], keep_sign: bool) -> pipeline::Outputs {
     let aff = [[4.0, 0.0, 0.0, 0.0], [0.0, 4.0, 0.0, 0.0], [0.0, 0.0, 4.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-    pipeline::run_sa2rage(head, head, &pair[0], &pair[1], &aff, &aff, &mp_params(), &sa_params(), false, keep_sign)
+    // the UNI range check refuses a constant image
+    let uni = Array3::from_shape_fn(head.dim(), |p| head[p] * (1.0 + 0.001 * p.0 as f64));
+    pipeline::run_sa2rage(&uni, Some(head), &pair[0], &pair[1], &aff, &aff, &mp_params(), &sa_params(), false, keep_sign).unwrap()
+}
+
+#[test]
+fn how_the_scans_are_stored() {
+    // the same T1 from a UNI stored as -0.5 to 0.5, and from a SA2RAGE pair the other way around
+    let (head, b1, pair) = made_up(0.98, 0.0);
+    let p = mp_params();
+    let uni = Array3::from_shape_fn(head.dim(), |q| {
+        let b = b1[q];
+        let (s1, s2) = model::mprage_signal(p.tr, p.tis, p.nz, p.flash_tr, (b * p.flip.0, b * p.flip.1), &[1.5], p.inv_eff);
+        if head[q] > 0.0 { s1[0] * s2[0] / (s1[0] * s1[0] + s2[0] * s2[0]) } else { -0.5 }
+    });
+    let aff = [[4.0, 0.0, 0.0, 0.0], [0.0, 4.0, 0.0, 0.0], [0.0, 0.0, 4.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let sa = |uni: &Array3<f64>, a: &Array3<f64>, b: &Array3<f64>, sap: &Sa2rageParams| {
+        pipeline::run_sa2rage(uni, Some(&head), a, b, &aff, &aff, &p, sap, false, false)
+    };
+    let want = sa(&uni.mapv(|v| 4095.0 * (v + 0.5)), &pair[0], &pair[1], &sa_params()).unwrap();
+    assert!((want.t1_corr[[14, 16, 13]] - 1500.0).abs() < 10.0);
+    // one voxel that has a B1 only in the wrong order must not decide the order
+    let mut odd = pair.clone();
+    odd[0][[3, 16, 13]] = 7.0 * odd[1][[3, 16, 13]];
+    let odd = sa(&uni, &odd[0], &odd[1], &sa_params()).unwrap();
+    assert!((odd.t1_corr[[14, 16, 13]] - 1500.0).abs() < 10.0);
+    // nothing in the images
+    let none = Array3::zeros(head.dim());
+    assert!(sa(&uni, &none, &none, &sa_params()).err().unwrap().contains("no B1"));
+    for got in [sa(&uni, &pair[0], &pair[1], &sa_params()), sa(&uni, &pair[1], &pair[0], &sa_params())] {
+        let worst = got.unwrap().t1_corr.iter().zip(&want.t1_corr).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(worst < 1e-3, "{worst}");
+    }
+    // a UNI stored as -4096 to 4094
+    let signed = sa(&uni.mapv(|v| (4095.0 * (v + 0.5)).round() * 2.0 - 4096.0), &pair[0], &pair[1], &sa_params()).unwrap();
+    assert!((signed.t1_corr[[14, 16, 13]] - want.t1_corr[[14, 16, 13]]).abs() < 2.0);
+    // pulses that do not fit
+    let long = Sa2rageParams { nz: (32.0, 32.0), ..sa_params() };
+    assert!(sa(&uni, &pair[0], &pair[1], &long).err().unwrap().contains("SA2RAGE readouts do not fit"));
+
+    // a B1 map with nothing outside the head, or that stops in the head
+    let map = |b1: &Array3<f64>, fallback: bool| {
+        pipeline::run_b1map(&uni, Some(&head), b1, &aff, &aff, "relative", 80.0, &p, false, fallback).unwrap()
+    };
+    let percent = pipeline::run_b1map(&uni, Some(&head), &(&b1 * 100.0), &aff, &aff, "percent", 80.0, &p, false, false).unwrap();
+    assert!(percent.b1.iter().zip(&map(&b1, false).b1).all(|(a, b)| (a - b).abs() < 1e-6));
+    let short = head.slice(ndarray::s![.., .., 1..]).to_owned();
+    let wrong = pipeline::run_b1map(&uni, Some(&short), &b1, &aff, &aff, "relative", 80.0, &p, false, false);
+    assert!(wrong.err().unwrap().contains("not the same size"));
+    let cut = Array3::from_shape_fn(b1.dim(), |q| if head[q] > 0.0 { b1[q] } else { 0.0 });
+    let got = map(&cut, false);
+    let inside = || head.indexed_iter().filter(|(_, &v)| v > 0.0).map(|(q, _)| q);
+    let worst = inside().map(|q| (got.b1[q] - b1[q]).abs()).fold(0.0, f64::max);
+    let worst_t1 = inside().map(|q| (got.t1_corr[q] - 1500.0).abs()).fold(0.0, f64::max);
+    eprintln!("  B1 map cut at the head: B1 off by {worst:.3}, T1 by {worst_t1:.0} ms at worst");
+    assert!(worst < 0.05 && worst_t1 < 40.0);
+    let half = Array3::from_shape_fn(b1.dim(), |q| if q.2 < 13 { cut[q] } else { 0.0 });
+    let top = [14, 16, 22];
+    assert!(map(&half, false).t1_corr[top] == 0.0 && map(&half, true).t1_corr[top] > 1000.0);
+}
+
+#[test]
+fn short_t1_is_no_answer() {
+    // the table starts at a T1 of 0.5 s. A UNI brighter than that is 4 s, "no answer"
+    let p = mp_params();
+    let (s1, s2) = model::mprage_signal(p.tr, p.tis, p.nz, p.flash_tr, p.flip, &[0.45, 0.48, 0.52, 0.6], p.inv_eff);
+    let uni = Array3::from_shape_fn((5, 1, 1), |(i, _, _)| {
+        if i == 4 { 0.0 } else { 4095.0 * (s1[i] * s2[i] / (s1[i] * s1[i] + s2[i] * s2[i]) + 0.5) }
+    });
+    let t1 = correct::t1b1_correct_with_b1map(&uni, &Array3::ones(uni.dim()), &p, &Array3::from_elem(uni.dim(), true)).unwrap().t1_ms;
+    assert!(t1[[0, 0, 0]] == 4000.0 && t1[[1, 0, 0]] == 4000.0);
+    assert!((t1[[2, 0, 0]] - 520.0).abs() < 25.0 && (t1[[3, 0, 0]] - 600.0).abs() < 25.0, "{t1}");
 }
 
 #[test]
@@ -403,7 +493,7 @@ fn darkest_voxels_get_a_t1() {
     // both T1 lists hold 5.0 itself, so UNI at its floor reads as 5 s, not as 4 s ("no answer")
     assert_eq!(interp::arange_rounded(0.05, 5.0 + 1e-9, 0.05)[99], 5.0);
     assert_eq!(interp::arange_rounded(0.5, 5.2 + 1e-9, 0.05)[90], 5.0);
-    let (b1, _, t1) = correct::build_mp2rage_t1_lookup(&mp_params());
+    let (b1, _, t1) = correct::build_mp2rage_t1_lookup(&mp_params()).unwrap();
     let nominal = b1.iter().position(|b| (b - 1.005).abs() < 1e-6).unwrap();
     assert!((t1[[nominal, 0]] - 5.0).abs() < 1e-9, "{}", t1[[nominal, 0]]);
 }

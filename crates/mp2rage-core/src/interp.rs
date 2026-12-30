@@ -3,14 +3,14 @@
 //! The parity of the whole pipeline hinges on these matching the Python
 //! reference bit-for-bit-ish (within f64 rounding): `np.arange` lengths,
 //! `np.interp`, `np.argmax/argmin` first-tie, banker's rounding, and
-//! SciPy's Fritsch–Carlson `PchipInterpolator`.
+//! SciPy's Fritsch-Carlson `PchipInterpolator`.
 
 /// NumPy-exact `np.arange(start, stop, step)`. Reproduces both the length
 /// (`ceil((stop-start)/step)`) and the exact bit pattern of every element.
 ///
 /// NumPy's float fill is NOT `start + i*step`: it sets `buffer[1] = start+step`,
 /// takes `delta = (start+step) - start`, and computes `buffer[i]` with a fused
-/// multiply-add `fma(i, delta, start)`. Getting this bit-exact matters — a 1-ULP
+/// multiply-add `fma(i, delta, start)`. Getting this bit-exact matters: a 1-ULP
 /// drift can flip a value across a lookup-table edge and turn a real number into
 /// a NaN sentinel. Rust's `mul_add` is the same IEEE-754 fused operation.
 pub fn arange(start: f64, stop: f64, step: f64) -> Vec<f64> {
@@ -70,7 +70,7 @@ pub fn argmin(v: &[f64]) -> usize {
     best
 }
 
-/// Round half to even (banker's rounding) — matches `np.round`.
+/// Round half to even (banker's rounding), matches `np.round`.
 /// Rust's `f64::round` is half-away-from-zero, which differs.
 #[inline]
 pub fn round_half_even(x: f64) -> f64 {
@@ -150,7 +150,7 @@ fn pchip_edge_case(h0: f64, h1: f64, m0: f64, m1: f64) -> f64 {
     d
 }
 
-/// SciPy `_find_derivatives`: Fritsch–Carlson node derivatives for PCHIP.
+/// SciPy `_find_derivatives`: Fritsch-Carlson node derivatives for PCHIP.
 fn pchip_derivatives(x: &[f64], y: &[f64]) -> Vec<f64> {
     let n = x.len();
     let mut d = vec![0.0f64; n];

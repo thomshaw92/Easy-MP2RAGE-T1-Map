@@ -168,7 +168,7 @@ pub fn binary_closing(m: &Array3<bool>, iterations: usize) -> Array3<bool> {
     d
 }
 
-/// `scipy.ndimage.binary_fill_holes` — background not connected to the border
+/// `scipy.ndimage.binary_fill_holes`: background not connected to the border
 /// (via 6-connectivity) is filled. Flood-fills background from the volume edge.
 pub fn binary_fill_holes(m: &Array3<bool>) -> Array3<bool> {
     let (nx, ny, nz) = m.dim();

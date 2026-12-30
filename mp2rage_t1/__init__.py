@@ -7,7 +7,7 @@ MP2RAGE-related-scripts (https://github.com/JosePMarques/MP2RAGE-related-scripts
 from .model import (mprage_signal, mp2rage_lookuptable, t1_from_uni,
                     sa2rage_lookuptable, t1b1_correct, t1b1_correct_with_b1map)
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"
 __all__ = ["mprage_signal", "mp2rage_lookuptable", "t1_from_uni",
            "sa2rage_lookuptable", "t1b1_correct", "t1b1_correct_with_b1map", "run"]
 

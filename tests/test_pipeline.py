@@ -30,9 +30,10 @@ def signals(p, b1, t1, efficiency):
     return [np.interp(b1, grid, s[:, i]) for i in (0, 1)]
 
 
-def run(b1, noise=0.0, uni_json={}, **options):
+def run(b1, noise=0.0, uni_json={}, change=lambda files: None, **options):
     """The whole pipeline on a head with this B1 and a T1 of 1.5 s, its SA2RAGE pair saved
-    as magnitudes. Returns its result, its log and the pair."""
+    as magnitudes. `change` edits the scans before they are saved. Returns the pipeline's
+    result, its log and the pair."""
     rng = np.random.default_rng(0)
     i1, i2 = signals(MP, b1, 1.5, lambda b: 0.96)
     uni = np.round(4095 * (i1 * i2 / (i1 ** 2 + i2 ** 2) + 0.5)) * HEAD
@@ -45,10 +46,12 @@ def run(b1, noise=0.0, uni_json={}, **options):
         inv1=(1000.0 * HEAD, dict(inv, InversionTime=0.84, FlipAngle=5)),
         inv2=(1000.0 * HEAD, dict(inv, InversionTime=2.37, FlipAngle=6)),
         sa=(np.stack(pair, -1), dict(iop, SeriesDescription='sa2rage', FlipAngle=6)))
+    change(files)
     log = []
     with tempfile.TemporaryDirectory() as d:
-        for name, (data, sidecar) in files.items():
-            nib.save(nib.Nifti1Image(data.astype(np.float32), np.diag([4.0, 4, 4, 1])), f'{d}/{name}.nii.gz')
+        for name, (data, sidecar, *affine) in files.items():
+            nib.save(nib.Nifti1Image(data.astype(np.float32), *(affine or [np.diag([4.0, 4, 4, 1])])),
+                     f'{d}/{name}.nii.gz')
             with open(f'{d}/{name}.json', 'w') as f:
                 json.dump(sidecar, f)
         options = dict(dict(mp2rage_nz=(64, 128), sa2rage_nz=(24, 24)), **options)
@@ -137,25 +140,38 @@ def test_open_holes_in_the_mask():
     head[12:17, 11:16, 8:] = 0                        # a channel, open to the outside
     m = pipeline.brain_mask(head)
     assert m[12:17, 11:16, 8:19].all() and not m[12:17, 11:16, 23:].any()
+    # a head that goes on past the last slices, and one with no value around it
+    head = np.pad(np.full((10, 10, 12), 100.0), ((3, 3), (3, 3), (0, 0)))
+    for h in (head, np.where(head > 0, head, np.nan)):
+        assert np.array_equal(pipeline.brain_mask(h), head > 0)
 
 
 def test_time_between_pulses_and_counts():
     uni = nib.Nifti1Image(np.zeros((8, 8, 176)), np.eye(4))
 
-    def params(excitation=None, given=None, **options):
+    def params(excitation=None, given=None, sidecar={}, **options):
         meta = dicom_io._meta_from_json(dict(RepetitionTime=4.3, RepetitionTimeExcitation=excitation,
-                                             ImageOrientationPatientDICOM=[1, 0, 0, 0, 1, 0]))
+                                             ImageOrientationPatientDICOM=[1, 0, 0, 0, 1, 0], **sidecar))
         p = dicom_io.build_mp2rage_params(dict(uni=dict(asc={}, meta=meta)), uni, given, 0.96,
                                           tis=(0.84, 2.37), fa=(5, 6), **options)
-        return p['TRFLASH'], p['TRFLASH_from'], p['NZslices']
+        return p['TRFLASH'], p['TRFLASH_from'], p['NZslices'], p['NZslices_from']
 
-    assert params(0.0067, 0.006) == (0.006, '--trflash', (88, 88))
-    assert params(0.0067, nz=(60, 120)) == (0.0067, 'sidecar', (60, 120))
+    assert params(0.0067, 0.006) == (0.006, '--trflash', (88, 88), 'assumed')
+    assert params(0.0067, nz=(60, 120)) == (0.0067, 'sidecar', (60, 120), '--mp2rage-nz')
+    # dcm2niix's PartialFourier is the phase direction's, so it says nothing of the slices
+    for sidecar, counts in ((dict(PartialFourier=0.75), (88, 88, 'assumed')),
+                            (dict(PartialFourier=0.75, PartialFourierDirection='PHASE'), (88, 88, 'assumed')),
+                            (dict(PartialFourier=0.75, PartialFourierDirection='SLICE_SELECT'), (44, 88, 'header')),
+                            (dict(SlicePartialFourier=0.75, ParallelReductionFactorOutOfPlane=2), (22, 44, 'header')),
+                            (dict(NumberShots=[40, 80]), (40, 80, 'header'))):
+        p = params(sidecar=sidecar)
+        assert (*p[2], p[3]) == counts, (sidecar, p)
     for wrong in (None, 0.0005, 4.3):                 # none, next to nothing, the outer TR
         assert params(wrong)[:2] == (0.007, 'assumed')
     log = run(field(0.98))[1]
-    assert '7.0 ms is assumed' in log and '5.0 ms is assumed' in log
-    log = run(field(0.98), uni_json=dict(RepetitionTimeExcitation=0.0068), sa2rage_trflash_ms=4.9)[1]
+    assert '7.0 ms is assumed' in log and '5.0 ms between pulses (--sa2rage-trflash)' in log
+    log = run(field(0.98), uni_json=dict(RepetitionTimeExcitation=0.0068), sa2rage_trflash_ms=4.9,
+              sa2rage_tr=2.4, sa2rage_td1=0.15, sa2rage_td2=1.5, sa2rage_fa=(6, 6))[1]
     assert 'WARNING' not in log and '6.80ms (sidecar)' in log and '4.90ms' in log
     try:
         run(field(0.98), mp2rage_nz=(96, 160))
@@ -164,8 +180,144 @@ def test_time_between_pulses_and_counts():
         assert '--mp2rage-nz' in str(e)
 
 
+def test_sa2rage_settings():
+    def settings(asc, *metas):
+        recs = [dict(asc=asc, meta=dicom_io._meta_from_json(dict(FlipAngle=6, **m))) for m in metas]
+        p = dicom_io.build_sa2rage_params(recs, nib.Nifti1Image(np.zeros((8, 8, 48)), np.eye(4)), nz=(24, 24))
+        return p['TR'], p['TIs'], p['FlipDegrees'], p['TRFLASH'], len(p['assumed'])
+
+    asc = {'alTR[0]': 2400000, 'alTI[0]': 106000, 'alTI[1]': 1800000,
+           'adFlipAngleDegree[0]': 6, 'adFlipAngleDegree[1]': 10}
+    assert settings(asc, {}) == (2.4, (0.106, 1.8), (6, 10), 0.005, 1)
+    # one file for each delay, one sidecar with the delay in ms
+    pair = [dict(InversionTime=106, RepetitionTime=2.4), dict(InversionTime=1.8, RepetitionTime=2.4)]
+    assert settings({}, *pair) == (2.4, (0.106, 1.8), (6, 6), 0.005, 1)
+    # RepetitionTime can hold the second delay, or the time between pulses
+    assert settings({}, dict(InversionTime=0.15, RepetitionTime=1.5)) == (2.4, (0.15, 1.5), (6, 6), 0.005, 4)
+    assert settings({}, dict(RepetitionTime=0.0049)) == (2.4, (0.15, 1.5), (6, 6), 0.0049, 4)
+
+
+def test_how_the_scans_are_stored():
+    """The same T1 from a UNI stored as -0.5 to 0.5, 0 to 1 or -4096 to 4094, a SA2RAGE pair the other
+    way around or in two files, INV2 without INV1, and scans given twice."""
+    b1 = field(0.98)
+    before = set(os.listdir(tempfile.gettempdir()))
+    want = run(b1)[0]['t1_corrected']
+
+    def small_uni(f):
+        f['uni'] = (np.where(HEAD, f['uni'][0] / 4095 - 0.5, -0.5), f['uni'][1])
+
+    def uni_0_to_1(f):
+        f['uni'] = (f['uni'][0] / 4095, f['uni'][1])
+
+    def uni_signed(f):
+        f['uni'] = (2 * f['uni'][0] - 4096, f['uni'][1])
+
+    def one_odd_voxel(f):                             # it has a B1 only in the wrong order
+        pair = f['sa'][0].copy()
+        pair[3, 16, 13, 0] = 7 * pair[3, 16, 13, 1]
+        f['sa'] = (pair, f['sa'][1])
+
+    def swapped(f):
+        f['sa'] = (f['sa'][0][..., ::-1], f['sa'][1])
+
+    def two_files(f):
+        pair, sidecar = f.pop('sa')
+        f['s2'] = (pair[..., 1], dict(sidecar, InversionTime=1.5))
+        f['s1'] = (pair[..., 0], dict(sidecar, InversionTime=0.15))
+
+    def no_inv1(f):
+        del f['inv1']
+
+    def twice(f):
+        f['uni_again'] = (0 * f['uni'][0], f['uni'][1])
+
+    for change in (small_uni, uni_0_to_1, uni_signed, one_odd_voxel, swapped, two_files, no_inv1, twice):
+        res, log, _ = run(b1, change=change, mp2rage_tis=(0.84, 2.37), mp2rage_fa=(5, 6))
+        far = X[..., 0] > -20 if change is one_odd_voxel else HEAD
+        assert np.abs(res['t1_corrected'] - want)[far].max() < 0.5, change.__name__
+        inputs = res['params']['inputs']
+        if change is no_inv1:
+            assert inputs['inv2'].endswith('inv2.nii.gz') and 'inv1' not in inputs
+        if change is twice:
+            assert inputs['uni'].endswith('/uni.nii.gz') and 'uni_again.nii.gz is not used' in log
+    left = set(os.listdir(tempfile.gettempdir())) - before
+    assert not [n for n in left if n.startswith('mp2rage_')]
+
+
+def test_edge_of_the_b1_map():
+    b1 = field(1.1)
+    with tempfile.TemporaryDirectory() as d:
+        nib.save(nib.Nifti1Image((b1 * HEAD).astype(np.float32), np.diag([4.0, 4, 4, 1])), d + '/b1.nii.gz')
+        res = run(b1, b1_map=d + '/b1.nii.gz', b1_map_type='relative')[0]
+    error = np.abs(res['b1'] - b1)[HEAD].max(), np.abs(res['t1_corrected'] - 1500)[HEAD].max()
+    print('  worst in the head: B1 off by %.3f, T1 by %.0f ms' % error)
+    assert error[0] < 0.05 and error[1] < 40
+
+    # a B1 source over the lower half only: no T1 above it, or the uncorrected T1 if asked
+    top = HEAD & (np.arange(SHAPE[2]) > 17)
+    half = lambda f: f.update(sa=(f['sa'][0][:, :, :15], f['sa'][1]))
+    res, log, _ = run(b1, change=half)
+    assert (res['t1_corrected'][top] == 0).all() and "outside the SA2RAGE's field of view" in log
+    res = run(b1, change=half, fallback_uncorrected=True)[0]
+    assert (res['t1_corrected'][top] > 1000).all()
+
+
+def test_short_t1():
+    # the table starts at a T1 of 0.5 s. A UNI brighter than that is "no answer", 4 s
+    i1, i2 = [model.mprage_signal(MP['TR'], MP['TIs'], MP['NZslices'], MP['TRFLASH'], MP['FlipDegrees'],
+                                  np.array([0.45, 0.48, 0.52, 0.6]))[i] for i in (0, 1)]
+    uni = 4095 * (i1 * i2 / (i1 ** 2 + i2 ** 2) + 0.5)
+    t1 = model.t1b1_correct_with_b1map(np.append(uni, 0), np.ones(5), MP)['T1'][:4]
+    print('  T1 of 450, 480, 520 and 600 ms:', t1.round())
+    assert all(t == 4000 or abs(t - true) < 25 for t, true in zip(t1, (450, 480, 520, 600))) and t1[3] < 700
+
+
+def test_voltage_warning():
+    """B1 holds at the reference voltage of its own scan."""
+    for volts, said in ((None, False), (221, False), (250, '14% too high'), (187, '15% too low')):
+        change = lambda f: f['sa'][1].update(TxRefAmp=volts)
+        log = run(field(0.98), uni_json=dict(TxRefAmp=220), change=change)[1]
+        assert ('reference voltage' in log) == bool(said) and (said or '') in log
+
+
+def test_sa2rage_or_b1_map():
+    def kind(desc, protocol, itype, seq, volumes=1):
+        meta = dicom_io._meta_from_json(dict(SeriesDescription=desc, ProtocolName=protocol, SequenceName=seq,
+                                             ImageType=itype.split('/'), ScanningSequence='GR_IR'))
+        return dicom_io.classify(meta, lambda: volumes)
+
+    m = 'ORIGINAL/PRIMARY/M/ND'
+    # the two images: one series, two series, and with only the protocol naming them
+    assert kind('sa2rage_UQ', '', m, 'fl3d1', 2) == 'sa2rage'
+    assert kind('sa2rage_b1map', '', m, 'fl3d1', 2) == 'sa2rage'
+    assert kind('SA2RAGE_3D_B1map_INV1', 'SA2RAGE_3D_B1map', m, '*tfl3d1_16ns') == 'sa2rage'
+    assert kind('InvContrast2', 'SA2RAGE_3D_B1map', m, '*tfl3d1_16ns') == 'sa2rage'
+    # the scanner's own map from them
+    assert kind('SA2RAGE_3D_B1map_UNI_Images', '', 'DERIVED/PRIMARY/M/ND/UNI', '*tfl3d1_16ns') == 'b1_other'
+    for desc in ('B1_map', 'B1_MAP', 'B1map', 'SA2RAGE_B1_map', 'sa2rage_b1map'):
+        assert kind(desc, 'sa2rage_UQ', m, 'fl3d1') == kind(desc, '', m, 'fl3d1') == 'b1_other'
+    # a tfl scan's flip-angle map and its anatomical image
+    for desc, seq in (('b1map_tra', 'tfl2d1_16'), ('B1-Map-Siemens', ''), ('renamed', '*tfl2d1_16')):
+        assert kind(desc, '', 'ORIGINAL/PRIMARY/FLIP ANGLE MAP/ND', seq) == 'tfl_famap'
+        assert kind(desc, '', m, seq) == 'b1_other'
+    assert kind('mp2rage_UNI_Images', '', 'DERIVED/PRIMARY/M/ND/UNI', '*tfl3d1_16ns') == 'uni'
+    assert kind('mp2rage_INV1', '', m, '*tfl3d1_16ns') == 'mp2rage_inv'
+
+    # a tfl map's values are degrees x 10, and its own header has the nominal angle
+    b1 = field(1.1)
+    with tempfile.TemporaryDirectory() as d:
+        nib.save(nib.Nifti1Image((900 * b1 * HEAD).astype(np.float32), np.diag([4.0, 4, 4, 1])), d + '/b1.nii.gz')
+        for header, given, angle, note in ((90, None, 90, 'header'), (10, None, 80, 'assumed'), (90, 70, 70, 'given')):
+            with open(d + '/b1.json', 'w') as f:
+                json.dump(dict(FlipAngle=header), f)
+            res, log, _ = run(b1, b1_map=d + '/b1.nii.gz', b1_ref_angle=given)
+            assert f'ref={angle}deg ({note})' in log and ('so 80 degrees is assumed' in log) == (note == 'assumed')
+            assert abs(np.nanmedian(res['b1'][HEAD]) / np.median(b1[HEAD]) - 90 / angle) < 0.01
+
+
 if __name__ == '__main__':
     for name, test in list(globals().items()):
-        if name.startswith('test_'):
+        if name.startswith('test_') and (len(sys.argv) < 2 or name in sys.argv[1:]):
             test()
             print('ok', name)

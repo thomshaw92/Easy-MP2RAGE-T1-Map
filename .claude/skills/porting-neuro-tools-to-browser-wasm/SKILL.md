@@ -120,10 +120,11 @@ reference on real data (max|diff| ~ 0), (3) headless Node e2e driving
   few tags (`DERIVED\SECONDARY`, new SOP/Series UIDs, RescaleType, bits), keep geometry.
   Validate with pydicom (geometry preserved, pixels are the computed map).
 - **De-identify (offer it as an opt-in): use a fail-safe whitelist, not a blacklist.**
-  Keep only the technical/geometry/rendering/UID tags a viewer needs (the image-pixel
-  group 0x0028 and pixel data 0x7FE0 wholesale, file-meta 0x0002 minus the AE-title
-  tags 0016/0017, and an enumerated set of SOP/geometry/MR-technique tags); drop
-  everything else, so any tag you did not list is removed by omission. Keep the DICOM
+  Keep only the technical/geometry/rendering/UID tags a viewer needs (pixel data 0x7FE0,
+  and an enumerated set of file-meta 0x0002, image-pixel 0x0028 and SOP/geometry/
+  MR-technique tags); drop everything else, so any tag you did not list is removed by
+  omission. List the tags of 0x0002 and 0x0028 one by one too: 0028,4000 is operator free
+  text and 0002,0102 a private-information blob. Keep the DICOM
   Type-2 identity tags (PatientName, PatientID, StudyDate/Time, StudyID, ...) present
   but blanked for conformance. Re-map StudyInstanceUID and FrameOfReferenceUID to
   salted values to break linkage back to the source study. Only then stamp

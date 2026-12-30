@@ -21,8 +21,6 @@ References
 Marques et al., NeuroImage 49:1271-1281 (2010)  -- MP2RAGE T1 mapping
 Marques & Gruetter, PLoS ONE 8:e69294 (2013)     -- B1 correction / SA2RAGE
 Eggenschwiler et al., MRM 67:1609-1619 (2012)    -- SA2RAGE B1 mapping
-
-Author: refactor generated for T. Shaw (UQ), 2026.
 """
 
 from __future__ import annotations
@@ -199,19 +197,11 @@ def sa2rage_lookuptable(mp2rage_tr, TIs, flip_deg, nZslices, flash_tr,
     B1vector = np.arange(0.005, 2.5 + 1e-9, 0.005)
     intensity = np.zeros_like(B1vector)
 
-    if np.ndim(nZslices) == 0:
-        nZ_bef = nZslices / 2.0
-        nZ_aft = nZslices / 2.0
-        nZtot = float(nZslices)
-    else:
-        nZ_bef, nZ_aft = float(nZslices[0]), float(nZslices[1])
-        nZtot = nZ_bef + nZ_aft
-
-    valid = ((TIs[1] - TIs[0]) >= nZtot * flash_tr
-             and TIs[0] >= nZ_bef * flash_tr
-             and TIs[1] <= (mp2rage_tr - nZ_aft * flash_tr))
-    if not valid:
-        raise ValueError("SA2RAGE timing invalid for these parameters.")
+    if not _timing_valid(mp2rage_tr, TIs, nZslices, flash_tr):
+        raise ValueError(
+            "SA2RAGE timing invalid for these parameters (the pulses do not fit around the "
+            "delays). Check --sa2rage-nz, --sa2rage-trflash, --sa2rage-td1, --sa2rage-td2 "
+            "and --sa2rage-tr.")
 
     for m, B1 in enumerate(B1vector):
         sat_eff = -np.cos(B1 * np.pi / 2.0)
@@ -269,7 +259,9 @@ def _build_mp2rage_t1_lookup(mp2rage, invEFF):
     T1matrix = np.zeros((B1_vector.size, MP2RAGE_vector.size))
     for k in range(B1_vector.size):
         T1matrix[k, :] = _pchip_safe(MP2RAGEmatrix[k, :], T1_vector, MP2RAGE_vector)
-    T1matrix = np.nan_to_num(T1matrix, nan=4.0)
+    # T1 past the dark end of the UNI is 4 s, "no answer". The bright end, below 0.5 s, stays
+    # NaN: 4 s there blended into the T1s next to it.
+    T1matrix = np.where(np.isnan(T1matrix) & (MP2RAGE_vector < 0.3), 4.0, T1matrix)
 
     fT1 = RegularGridInterpolator((B1_vector, MP2RAGE_vector), T1matrix,
                                   bounds_error=False, fill_value=np.nan)
@@ -342,7 +334,7 @@ def t1b1_correct(uni_img, sa2rage_ratio, mp2rage, sa2rage, brain=None,
     T1temp = np.zeros(shape)
     B1temp = np.zeros(shape)
     brain[ratio == 0] = 0
-    brain[MP2RAGEimg == MP2RAGEimg.min()] = 0
+    brain[MP2RAGEimg == np.nanmin(MP2RAGEimg)] = 0
     T1temp[brain == 0] = 0.0
     T1temp[brain != 0] = 1.5
     Sa2_filled = Sa2RAGEimg.copy()
@@ -409,7 +401,7 @@ def t1b1_correct_with_b1map(uni_img, b1_rel, mp2rage, brain=None,
     # do not solve where B1 is missing or the UNI is at its floor
     brain[~np.isfinite(b1)] = 0
     brain[b1 == 0] = 0
-    brain[MP2RAGEimg == MP2RAGEimg.min()] = 0
+    brain[MP2RAGEimg == np.nanmin(MP2RAGEimg)] = 0
 
     T1temp = np.zeros(shape)
     idx = brain != 0

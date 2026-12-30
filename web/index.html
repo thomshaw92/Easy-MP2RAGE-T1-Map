@@ -5,9 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Easy MP2RAGE T1 Map, T1 mapping, B1 correction &amp; UNI denoising</title>
 <!-- Anonymous usage analytics (Google Analytics 4) for NeuroDesk hosting stats.
-     Reports page views / interactions only. It never has access to your images,
+     Reports page views and interactions only. It never has access to your images,
      files or results, those are processed entirely in the browser and are never
-     uploaded. Fails silently offline; the app still works with the network off. -->
+     uploaded. Fails silently offline; once loaded, the app works with the network off. -->
 <script async src="https://www.googletagmanager.com/gtag/js?id=G-4Z9774J59Y"></script>
 <script>
   window.dataLayer = window.dataLayer || [];
@@ -184,7 +184,7 @@
       <h1>Easy <span class="g">MP2RAGE T1 Map</span></h1>
       <div class="tag">Quantitative <b>T1 maps</b> from MP2RAGE, B1 corrected (from SA2RAGE or a B1 map), with UNI <b>denoising</b>. 3T and 7T.</div>
     </div>
-    <span class="badge" title="Your images and all processing stay in this browser tab and are never uploaded. Only anonymous usage stats (page views) are collected.">🔒 Your images never leave your browser</span>
+    <span class="badge" title="Your images and all processing stay in this browser tab and are never uploaded. Only anonymous usage stats (page views and interactions) are collected.">🔒 Your images never leave your browser</span>
     <button class="tutbtn" id="tutorialBtn" title="Step-by-step walkthrough of how to use this tool.">📖 Tutorial</button>
     <button class="secondary reset" id="resetAll" title="Reset everything: clears all loaded images, JSON sidecars, sequence parameters and results, and returns the app to its initial state. Nothing is uploaded or deleted from your disk, this only clears what is loaded in the page.">↺ Reset all</button>
   </div>
@@ -223,7 +223,7 @@
     single <code>.zip</code>.</p>
     <p><b>Privacy.</b> Everything you load and all image processing runs inside this browser tab via
     WebAssembly. Your images, DICOM/NIfTI files and results are <b>never uploaded</b> to any server, and the
-    tool keeps working with the network disconnected. The page does load <b>Google Analytics</b>, which
+    tool keeps working with the network disconnected once the page has loaded. The page does load <b>Google Analytics</b>, which
     reports <b>anonymous usage</b> (page views and interactions) to the NeuroDesk team so they can see how
     many people use the tool. It <b>never has access to your images or results</b>, only that a visit
     happened. (If you use the folder picker, Chrome shows an &ldquo;upload… only continue if you trust this
@@ -285,7 +285,7 @@
 
   <div class="card hidden" id="bidsPanel">
     <h2><span class="step">B</span>BIDS dataset
-      <span class="i" data-tip="Each session shows the roles for a T1 map (UNI + INV2 + a B1 source) or denoise (UNI + INV1 + INV2). Green = matched, amber = non-standard or ambiguous (check it), red = missing (assign it by hand). ⚙ Calculate runs it using the parameters from that session's JSON sidecars (plus the current preset for TRFLASH, which BIDS does not store); the map then downloads on the row and shows in the viewer. Use 'Download & unload' to save it and free all memory before the next subject.">i</span>
+      <span class="i" data-tip="Each session shows the roles for a T1 map (UNI + INV2 + a B1 source) or denoise (UNI + INV1 + INV2). Green = matched, amber = non-standard or ambiguous (check it), red = missing (assign it by hand). ⚙ Calculate runs it using the parameters from that session's JSON sidecars, then the values you entered for it, then a preset for what neither gives; the log says which values were assumed. The map then downloads on the row and shows in the viewer. Use 'Download & unload' to save it and free all memory before the next subject.">i</span>
     </h2>
     <div class="row" style="align-items:center;gap:10px 14px;margin-bottom:8px;flex-wrap:wrap">
       <span id="bidsSummary" class="note"></span>
@@ -307,11 +307,11 @@
 
   <div class="card">
     <h2><span class="step">2</span>Sequence parameters
-      <span class="i" data-tip="These describe your acquisition and drive the T1 lookup. Use the 7T/3T presets or type your own. TRFLASH (GRE readout TR) is not stored in DICOM, confirm it from your protocol. NZslices = slices-per-slab × [partialFourier − 0.5, 0.5].">i</span>
+      <span class="i" data-tip="These describe your acquisition and drive the T1 lookup. Use the 7T/3T presets or type your own. TRFLASH (GRE readout TR) is not read from DICOM, confirm it from your protocol. NZslices = slices-per-slab × [partialFourier − 0.5, 0.5].">i</span>
     </h2>
     <div class="row" style="margin-bottom:10px;gap:10px;align-items:flex-end">
       <div class="field"><label>Parameters from
-        <span class="i" data-tip="JSON sidecars: read TI/flip/TR from dropped dcm2niix .json files. Image headers: from DICOM (auto-filled on import). Manual: type them / use a preset.">i</span></label>
+        <span class="i" data-tip="JSON sidecars: read the values from the dropped .json files that go with the images. Image headers: from DICOM (auto-filled on import). Manual: type them / use a preset.">i</span></label>
         <select id="paramSource">
           <option value="json">JSON sidecars</option>
           <option value="dicom">Image headers (DICOM)</option>
@@ -328,22 +328,22 @@
     <div class="grid" id="mpGrid"></div>
     <div id="saBlock">
       <h3 class="sub" style="margin-top:14px">SA2RAGE
-        <span class="i" data-tip="The SA2RAGE ratio (its two GRE volumes) is turned into a relative B1 map, then used to correct the MP2RAGE T1. TR / 2nd delay / 2nd flip angle are often not in the header, confirm them.">i</span>
+        <span class="i" data-tip="The SA2RAGE ratio (its two GRE volumes) is turned into a relative B1 map, then used to correct the MP2RAGE T1. TR / 2nd delay / 2nd flip angle are often not in the header, confirm them. They are read only from the two sidecars of a BIDS SA2RAGE.">i</span>
       </h3>
       <div class="grid" id="saGrid"></div>
     </div>
     <div id="b1Block" class="hidden">
       <h3 class="sub" style="margin-top:14px">B1 map
-        <span class="i" data-tip="A generic Siemens B1 map. 'tfl' = FLIP ANGLE MAP storing achieved flip ×10 (ref flip default 80°); 'percent' = % of nominal; 'relative' = already 1.0 = nominal.">i</span>
+        <span class="i" data-tip="A generic Siemens B1 map. 'tfl' = FLIP ANGLE MAP storing achieved flip ×10 (ref flip from its header, or 80°); 'percent' = % of nominal; 'relative' = already 1.0 = nominal.">i</span>
       </h3>
       <div class="grid" id="b1Grid"></div>
       <label class="chk" style="margin-top:10px">
         <input type="checkbox" id="extendFov"> Extend B1 map to the full brain FOV (off by default)
-        <span class="i" data-tip="Opt-in. If the B1 map covers a smaller field-of-view than the MP2RAGE (common for a low-res tfl B1 map), brain voxels outside it get no correction. B1⁺ transmit fields are spatially smooth, so this fits a low-order 3-D polynomial to the measured field and uses it to fill those voxels. Measured voxels are kept unchanged; filled regions are estimates, not measurements, check the B1 map output before trusting peripheral T1.">i</span>
+        <span class="i" data-tip="Opt-in. If the B1 map covers a smaller field-of-view than the MP2RAGE (common for a low-res tfl B1 map), brain voxels outside it get no corrected T1 (0). B1⁺ transmit fields are spatially smooth, so this fits a low-order 3-D polynomial to the measured field and uses it to fill those voxels. Measured voxels are kept unchanged; filled regions are estimates, not measurements, check the B1 map output before trusting peripheral T1.">i</span>
       </label>
     </div>
     <h3 class="sub" style="margin-top:14px">Advanced
-      <span class="i" data-tip="0 is off. Takes a residual slope of T1 on B1 out of the B1-corrected T1: this many ms off for each 0.1 of B1 above 1, added below 1. 15 was measured at 7T in five studies of one group. It is not a standard step, see the README. Do not use it at another field strength without checking. Presets and sidecars leave it as it is, and in BIDS mode it applies to every session.">i</span>
+      <span class="i" data-tip="0 is off. Takes a residual slope of T1 on B1 out of the B1-corrected T1: this many ms off for each 0.1 of B1 above 1, added below 1. It is not a standard step, see the README. Do not use it at another field strength without checking. Presets and sidecars leave it as it is, and in BIDS mode it applies to every session.">i</span>
     </h3>
     <div class="grid"><div class="field"><label for="t1slope">T1 slope on B1 (ms per 0.1)</label>
       <input id="t1slope" type="number" value="0" step="1"></div></div>
@@ -372,7 +372,7 @@
       </label>
       <label class="chk" title="Remove patient identity from the derived DICOM output.">
         <input type="checkbox" id="deid" checked> De-identify output DICOM
-        <span class="i" data-tip="Only affects the derived DICOM T1 series (produced when the input was a DICOM folder). Removes patient name / ID / birth date, institution, physician and date tags, and private tags, and marks the series de-identified. The NIfTI outputs never contain these tags.">i</span>
+        <span class="i" data-tip="Only affects the derived DICOM T1 series (produced when the input was a DICOM folder). Removes patient name / ID / birth date, institution, physician and date tags, and private tags, and marks the series de-identified. It does not change the image: a T1 map of the whole head can still show the face. The NIfTI outputs never contain these tags.">i</span>
       </label>
       <label class="chk" title="Fill non-converged T1 voxels (mostly CSF and other long-T1 fluid) with the uncorrected T1 instead of leaving them empty.">
         <input type="checkbox" id="fallbackUncorr"> Fill non-converged voxels

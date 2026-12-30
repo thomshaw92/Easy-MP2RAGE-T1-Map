@@ -1,4 +1,4 @@
-// Unit test for web/js/bids.js — the BIDS indexer used by the browser app.
+// Unit test for web/js/bids.js: the BIDS indexer used by the browser app.
 // Feeds it a synthetic entry list mirroring the real dataset's naming and
 // asserts role selection, b1kind, compliance states, runnable flags, and that a
 // TB1TFL anatomical reference is never chosen as the B1 source.
@@ -9,9 +9,9 @@ import { fileURLToPath } from 'url';
 import { dirname, resolve } from 'path';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const { parseEntities, indexBids } = await import(resolve(here, '../js/bids.js'));
+const { parseEntities, indexBids, bidsPath } = await import(resolve(here, '../js/bids.js'));
 
-// Opaque "file" objects — must be passed through unchanged.
+// Opaque "file" objects: must be passed through unchanged.
 const F = (tag) => ({ tag });
 const entry = (path) => ({ path, file: F(path) });
 
@@ -159,6 +159,34 @@ const sess = (id, ses) => subj(id).sessions.find((s) => s.id === ses);
   eq(s.runnable.denoise, false, 'sub-003 not runnable.denoise (no INV1)');
   ok(s.warnings.some((w) => /INV2 candidates/.test(w)), 'sub-003 warns ambiguous INV2');
 }
+
+// ---- inheritance, two-file SA2RAGE, receive field maps, two acquisitions -----
+{
+  const ses = (...paths) => indexBids(paths.map((p) => entry(p))).subjects[0].sessions;
+  const uni = 'sub-01/anat/sub-01_UNIT1.nii.gz';
+
+  const shared = ses('dataset_description.json', 'inv-1_MP2RAGE.json', 'sub-01/sub-01_inv-1_MP2RAGE.json',
+    'sub-01/ses-1/anat/sub-01_ses-1_UNIT1.nii.gz', 'sub-01/ses-1/anat/sub-01_ses-1_UNIT1.json', 'sub-01/ses-2/anat/sub-01_ses-2_UNIT1.nii.gz');
+  eq(shared.map((s) => s.id).join(), 'ses-1,ses-2', 'a subject-level sidecar is not a session');
+  eq(shared[0].sidecars.map((j) => j.base).join(), 'dataset_description,inv-1_MP2RAGE,sub-01_inv-1_MP2RAGE,sub-01_ses-1_UNIT1', 'the nearest sidecar comes last');
+
+  const fmap = (name) => `sub-01/fmap/sub-01_${name}.nii.gz`;
+  const [pair] = ses(uni, fmap('flip-1_inv-1_TB1SRGE'), fmap('flip-2_inv-2_TB1SRGE'));
+  ok(/inv-1/.test(pair.roles.B1SOURCE.path) && /inv-2/.test(pair.roles.B1SOURCE.second.path), 'the two SA2RAGE files are one source');
+  eq(pair.status.B1SOURCE.state, 'ok', 'and not ambiguous');
+  eq(ses(uni, fmap('flip-2_inv-2_TB1SRGE'))[0].roles.B1SOURCE, null, 'half a SA2RAGE is no source');
+  eq(ses(uni, fmap('acq-head_RB1COR'))[0].roles.B1SOURCE, null, 'a receive field map is no B1 source');
+
+  const inv = (acq) => `sub-01/anat/sub-01_${acq}inv-2_MP2RAGE.nii.gz`;
+  eq(ses(uni, inv('acq-b_'), inv(''))[0].roles.INV2.path, inv(''), 'INV2 is of the same acquisition as the UNI');
+}
+
+// ---- which files of the picked folder count --------------------------------
+eq(bidsPath('ds/sub-01/anat/sub-01_UNIT1.nii.gz'), 'sub-01/anat/sub-01_UNIT1.nii.gz', 'path from the subject on');
+eq(bidsPath('ds/derivatives/x/sub-01/anat/sub-01_UNIT1.nii.gz'), null, 'derivatives are left out');
+eq(bidsPath('ds/sourcedata/sub-01/anat/sub-01_UNIT1.nii.gz'), null, 'sourcedata is left out');
+eq(bidsPath('derivatives/x/sub-01/anat/sub-01_UNIT1.nii.gz'), 'sub-01/anat/sub-01_UNIT1.nii.gz', 'unless it is the folder that was picked');
+eq(bidsPath('ds/inv-1_MP2RAGE.json'), 'ds/inv-1_MP2RAGE.json', 'top-level sidecar');
 
 console.log(`bids.js: ${checks} assertions`);
 console.log('PASS ✅');

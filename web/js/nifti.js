@@ -1,4 +1,4 @@
-// Minimal NIfTI-1 reader/writer in JS — mirrors crates/mp2rage-cli/src/nifti_io.rs
+// Minimal NIfTI-1 reader/writer in JS: mirrors crates/mp2rage-cli/src/nifti_io.rs
 // so the data layout the WASM worker sees is exactly the validated convention:
 // flat, first index fastest (data[i + nx*(j + ny*k)] , 4D stacks t slowest).
 //

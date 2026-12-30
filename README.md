@@ -3,7 +3,9 @@
 B1-corrected T1 mapping from MP2RAGE, at 3T and 7T. Runs in the browser or from
 the command line.
 
-Web app: https://mp2rage.neurodesk.org/
+Web app: https://thomshaw92.github.io/Easy-MP2RAGE-T1-Map/
+
+Neurodesk also hosts a version of it: https://mp2rage.neurodesk.org/
 
 Drag in DICOM folders or NIfTI files, set their roles, and it computes a
 B1-corrected T1 map in your browser. Your images are never uploaded and all
@@ -11,8 +13,8 @@ processing runs client-side. Outputs download as NIfTI. When the input was a
 DICOM folder, the T1 map also downloads as a derived DICOM series.
 
 The hosted site loads Google Analytics for anonymous usage statistics (page
-views only, for the NeuroDesk team); it never has access to your images or
-results. Remove the Google Analytics snippet from web/index.html if you self-host
+views and interactions, for the NeuroDesk team); it never has access to your
+images or results. Remove the Google Analytics snippet from web/index.html if you self-host
 and do not want it.
 
 ## What it does
@@ -33,6 +35,10 @@ MP2RAGE-related-scripts (https://github.com/JosePMarques/MP2RAGE-related-scripts
 - MP2RAGE T1 lookup and B1 correction: Marques et al. 2010, NeuroImage.
 - SA2RAGE B1 mapping: Eggenschwiler et al. 2012, MRM.
 - UNI denoising (robust combination): O'Brien et al. 2014, PLoS ONE.
+
+The checks of scan settings, UNI scale and DICOM slices, the choice of BIDS sidecars,
+and the B1 map extension come from Neurodesk webapps
+(https://github.com/neurodesk/webapps, GPL-3.0-or-later).
 
 There are three implementations in this repo. The numeric core is validated to
 match across all three (see crates/mp2rage-cli/tests and tools/gen_golden.py):
@@ -74,28 +80,37 @@ Check these against your protocol:
 - --trflash is the MP2RAGE GRE readout TR (the time between pulses, in ms). It is
   not stored in DICOM. For NIfTI input it is read from the UNI's .json sidecar if
   the value there looks right. Otherwise 7.0 ms is assumed, with a warning in the
-  log. An error of 1 ms is about 40 ms in T1.
+  log. An error of 1 ms is about 40 ms in T1 with a 7T protocol, and less at 3T.
 - The number of pulses before and after the k-space centre is worked out from the
   slices and partial Fourier (NZ in the log). This is wrong for some versions of
-  the sequence. Override with --mp2rage-nz BEFORE AFTER.
-- SA2RAGE outer TR, second delay and second flip angle are not reliably in the
-  header. Header-derived defaults are used. Override with --sa2rage-tr,
-  --sa2rage-td2, --sa2rage-fa. If the header has no time between pulses, 5.0 ms is
-  assumed, with a warning. Override with --sa2rage-trflash.
+  the sequence. A NIfTI's .json sidecar rarely says whether the slices were partial
+  Fourier (its PartialFourier is the phase direction's). None is then assumed, with a
+  warning. Override with --mp2rage-nz BEFORE AFTER.
+- The SA2RAGE outer TR, two delays, two flip angles, pulse counts and time between
+  pulses are read from the header where it has them. Otherwise 2.4 s, 0.15 and 1.5 s,
+  the first angle for both, no partial Fourier and 5.0 ms are assumed, and the log
+  names each one. B1 and T1 depend on them. Override with --sa2rage-tr, --sa2rage-td1,
+  --sa2rage-td2, --sa2rage-fa, --sa2rage-nz and --sa2rage-trflash.
 - The first SA2RAGE image is negative where B1 is above about 1.1 (the middle of
   the brain at 7T), but scanners save magnitudes. Those voxels get their sign back
   and the log gives their number. --sa2rage-keep-sign turns this off.
 - Field strength is auto-detected and sets the SA2RAGE average T1 (1.2 s at 3T
   and below, 1.5 s at 7T). Override with --b0 or --sa2rage-avgt1.
 - With --b1-map, set --b1-map-type to how it stores B1: tfl (Siemens flip-angle
-  map, value = flip degrees times 10, prep angle --b1-ref-angle default 80),
+  map, value = flip degrees times 10, prep angle from its header or --b1-ref-angle),
   percent (100 = nominal), or relative (1.0 = nominal).
 
 ## Command line (Rust)
 
     cargo run -p mp2rage-cli --release -- \
       --uni UNI.nii.gz --inv2 INV2.nii.gz --b1-map B1.nii.gz \
-      --b1-map-type tfl --b1-extend-fov --out out
+      --b1-map-type tfl --b1-extend-fov --out out \
+      --mp-tr 5 --mp-ti 0.7 2.5 --mp-fa 4 5 --mp-nz 40 80 --mp-trflash 0.007
+
+It reads no scan settings from the headers. Give your own protocol's: the times are in
+seconds, and --mp-nz is the pulses before and after the k-space centre. Without them it
+uses a 7T protocol's values, with a warning. With --sa2rage, give --sa-tr, --sa-ti,
+--sa-fa, --sa-nz and --sa-trflash as well.
 
 ## Residual slope of T1 on B1 (an option, off by default)
 
@@ -105,9 +120,6 @@ On the web page it is the field under Sequence parameters, Advanced. The default
 which changes nothing.
 
 - It is not a standard step. Do not use it at another field strength without checking.
-- 15 ms per 0.1 was measured at 7 tesla in five studies of one group (white matter 15.5,
-  95% interval 14.1 to 17.0).
-- The likely cause is magnetisation transfer.
 - All of it is taken out for a T1 of 0.7 to 2.5 s, fading to none at 0.5 s and at 4 s.
   The B1-corrected UNI is made from the new T1. The uncorrected T1 does not change.
 - The Python tool and the web page write the value into the parameters file.
@@ -141,6 +153,8 @@ Tests:
     python tests/test_pipeline.py  # Python pipeline on made-up scans
     cargo test                     # Rust core parity + CLI + WASM API
     node web/test/e2e_node.mjs     # headless data path (WASM in Node)
+    node web/test/bids_test.mjs    # BIDS folders
+    node web/test/params_test.mjs  # sidecars and checks of the settings
 
 ## Notes
 
@@ -148,8 +162,14 @@ Tests:
   reference and the flip-angle map. Only the flip-angle map (the FLIP ANGLE MAP,
   or "famp", one) is the B1 map. Prefer the distortion-corrected (DIS2D/DIS3D)
   MP2RAGE images over the non-corrected _ND versions. The web app flags both.
+- A SA2RAGE is its two images, in one DICOM series or two. The B1 map that the
+  scanner makes from them is not used.
+- B1 holds at the reference voltage of its own scan (TxRefAmp). If the MP2RAGE was
+  scanned at another, the page and the Python tool give the difference in a warning
+  and do not correct it.
 - Use the plain UNI, not UNI-DEN, as the input to correction if you have it.
-  Voxels where the B1 fit does not converge are left as 0.
+  Voxels where the B1 fit does not converge, brain outside the B1 source's field of
+  view, and T1 below 0.5 s are left as 0.
 - Research code, no warranty. Check the maps and the parameters.
 
 ## Deploying

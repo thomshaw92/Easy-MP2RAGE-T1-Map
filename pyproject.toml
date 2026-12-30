@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "easy-mp2rage-t1-map"
-version = "0.1.0"
+version = "1.0.0"
 description = "B1-corrected T1 mapping from MP2RAGE (3T/7T) using SA2RAGE or a generic B1 map (Python port of Marques' scripts)"
 readme = "README.md"
 requires-python = ">=3.9"

@@ -26,7 +26,8 @@ def build_parser():
     p.add_argument('-o', '--output', required=True, metavar='DIR',
                    help="Output directory (t1map/ and b1map/ are written inside).")
     p.add_argument('-s', '--subject', default=None,
-                   help="Subject label for file names (default: from DICOM PatientID).")
+                   help="Subject label for file names (default: the DICOM PatientID, else "
+                        "the UNI's file or folder name).")
 
     g = p.add_argument_group('MP2RAGE')
     g.add_argument('--trflash', type=float, default=None, metavar='MS',
@@ -38,9 +39,8 @@ def build_parser():
                    help="Adiabatic inversion efficiency (valid at 3T and 7T).")
     g.add_argument('--t1-b1-slope', type=float, default=0.0, metavar='MS',
                    help="Take a residual slope of T1 on B1 out of the B1-corrected T1: this "
-                        "many ms off for each 0.1 of B1 above 1, added below 1. 0 is off. 15 "
-                        "was measured at 7T in one group's studies. Not a standard step: see "
-                        "the README.")
+                        "many ms off for each 0.1 of B1 above 1, added below 1. 0 is off. Not "
+                        "a standard step: see the README.")
     g.add_argument('--b0', type=float, default=None, metavar='TESLA',
                    help="Field strength (default: auto-detect from header). Sets the "
                         "3T vs 7T default for the SA2RAGE average-T1.")
@@ -54,7 +54,8 @@ def build_parser():
     g.add_argument('--mp2rage-nz', type=int, nargs=2, default=None, metavar=('BEFORE', 'AFTER'),
                    help="MP2RAGE pulses before and after the k-space centre of each readout. "
                         "By default worked out from the slices and partial Fourier, which "
-                        "is wrong for some versions of the sequence.")
+                        "is wrong for some versions of the sequence. A NIfTI's sidecar rarely "
+                        "gives the slice partial Fourier; none is then assumed, with a warning.")
 
     gb = p.add_argument_group('B1 source (generic B1 map; alternative to SA2RAGE)')
     gb.add_argument('--b1-map', default=None, metavar='PATH',
@@ -66,9 +67,9 @@ def build_parser():
                     help="How the B1 map encodes B1. tfl: Siemens tfl FLIP-ANGLE MAP "
                          "(stored = achieved flip x10). percent: %% of nominal (100 = "
                          "nominal). relative: already relative (1.0 = nominal).")
-    gb.add_argument('--b1-ref-angle', type=float, default=80.0, metavar='DEG',
-                    help="Nominal prep flip angle for --b1-map-type tfl "
-                         "(Siemens tfl b1map default 80).")
+    gb.add_argument('--b1-ref-angle', type=float, default=None, metavar='DEG',
+                    help="Nominal prep flip angle for --b1-map-type tfl. If omitted, the "
+                         "FlipAngle in the map's header or sidecar, or 80.")
     gb.add_argument('--b1-extend-fov', action='store_true',
                     help="Fill brain voxels that fell outside the measured B1-map "
                          "FOV with a smooth degree-3 polynomial fit (clamped to "
@@ -77,13 +78,20 @@ def build_parser():
 
     g2 = p.add_argument_group('SA2RAGE (defaults from header where possible)')
     g2.add_argument('--sa2rage-tr', type=float, default=None, metavar='S',
-                    help="SA2RAGE outer TR in s (default 2.4).")
+                    help="SA2RAGE outer TR in s (default: from the header, else 2.4 is "
+                         "assumed, with a warning).")
     g2.add_argument('--sa2rage-td1', type=float, default=None, metavar='S',
-                    help="SA2RAGE 1st delay in s (default: alTI[0] from header).")
+                    help="SA2RAGE 1st delay in s (default: from the header, else 0.15 is "
+                         "assumed, with a warning).")
     g2.add_argument('--sa2rage-td2', type=float, default=None, metavar='S',
-                    help="SA2RAGE 2nd delay in s (default 1.5).")
+                    help="SA2RAGE 2nd delay in s (default: from the header, else 1.5 is "
+                         "assumed, with a warning).")
     g2.add_argument('--sa2rage-fa', type=float, nargs=2, default=None, metavar=('A1', 'A2'),
-                    help="SA2RAGE two flip angles in deg (default: header FA for both).")
+                    help="SA2RAGE two flip angles in deg (default: from the header, else the "
+                         "first for both, with a warning).")
+    g2.add_argument('--sa2rage-nz', type=int, nargs=2, default=None, metavar=('BEFORE', 'AFTER'),
+                    help="SA2RAGE pulses before and after the k-space centre of each readout "
+                         "(default: from the slices and partial Fourier).")
     g2.add_argument('--sa2rage-trflash', type=float, default=None, metavar='MS',
                     help="SA2RAGE GRE readout TR (echo spacing) in ms. If not given: from "
                          "the header, else 5.0 is assumed, with a warning.")
@@ -119,6 +127,7 @@ def main(argv=None):
         trflash_ms=args.trflash, inv_eff=args.inv_eff, t1_b1_slope=args.t1_b1_slope,
         sa2rage_tr=args.sa2rage_tr, sa2rage_td1=args.sa2rage_td1,
         sa2rage_td2=args.sa2rage_td2, sa2rage_fa=args.sa2rage_fa,
+        sa2rage_nz=args.sa2rage_nz,
         sa2rage_avgt1=args.sa2rage_avgt1, sa2rage_trflash_ms=args.sa2rage_trflash,
         sa2rage_keep_sign=args.sa2rage_keep_sign, b0=args.b0,
         mp2rage_slices=args.mp2rage_slices, mp2rage_tis=args.mp2rage_tis,

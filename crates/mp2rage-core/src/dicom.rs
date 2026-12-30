@@ -1,7 +1,8 @@
 //! Minimal DICOM reader for uncompressed Siemens MP2RAGE/SA2RAGE series
-//! (Explicit or Implicit VR Little Endian, single-frame). Pure Rust, std-only,
+//! (Explicit or Implicit VR Little Endian, single-frame, rescaled). Pure Rust, std-only,
 //! so it compiles to WASM. Compressed transfer syntaxes are rejected (route via
 //! dcm2niix). Also parses the Siemens CSA/ASCCONV protocol for sequence params.
+//! `assemble()` and its four tests come from github.com/neurodesk/webapps.
 
 use std::collections::HashMap;
 
@@ -26,6 +27,8 @@ pub struct DicomFile {
     pub series_number: i32,
     pub series_uid: String,
     pub series_desc: String,
+    pub protocol: String,
+    pub sequence_name: String,
     pub image_type: Vec<String>,
     pub scanning_seq: String,
     pub inversion_time: f64, // ms
@@ -61,6 +64,30 @@ fn parse_ascconv(raw: &[u8]) -> HashMap<String, String> {
     out
 }
 
+/// Position after a value of undefined length that starts at `pos`. The items
+/// and sequences in it may have undefined lengths too, so count the open ones.
+fn skip_undefined(b: &[u8], mut pos: usize, implicit: bool) -> Option<usize> {
+    let mut open = 1;
+    while open > 0 {
+        let h = b.get(pos..)?;
+        if h.len() < 8 { return None; }
+        let (g, e) = (u16le(h, 0), u16le(h, 2));
+        let (head, len) = if g == 0xFFFE || implicit {
+            (8, u32le(h, 4) as usize)
+        } else if is_long_vr(&[h[4], h[5]]) {
+            if h.len() < 12 { return None; }
+            (12, u32le(h, 8) as usize)
+        } else {
+            (8, u16le(h, 6) as usize)
+        };
+        pos += head;
+        if g == 0xFFFE && (e == 0xE00D || e == 0xE0DD) { open -= 1; }
+        else if len == 0xFFFF_FFFF { open += 1; }
+        else { pos = pos.checked_add(len)?; }
+    }
+    Some(pos)
+}
+
 /// Parse one DICOM file's bytes.
 pub fn parse(bytes: &[u8]) -> Result<DicomFile, String> {
     let mut pos = 0usize;
@@ -72,6 +99,7 @@ pub fn parse(bytes: &[u8]) -> Result<DicomFile, String> {
     let mut implicit = false;
     let mut df = DicomFile { pixel_spacing: [1.0, 1.0], slice_thickness: 1.0, ..Default::default() };
     let mut csa = Vec::<u8>::new();
+    let (mut slope, mut intercept) = (1.0, 0.0);
 
     // helper to read one element header at `pos` for a given VR mode
     let read_elem = |b: &[u8], pos: &mut usize, implicit: bool| -> Option<(u16, u16, [u8; 2], usize)> {
@@ -118,17 +146,9 @@ pub fn parse(bytes: &[u8]) -> Result<DicomFile, String> {
     // main dataset
     while pos < bytes.len() {
         let (g, e, vr, len) = match read_elem(bytes, &mut pos, implicit) { Some(x) => x, None => break };
-        // skip sequences (defined or undefined length)
-        if &vr == b"SQ" || len == 0xFFFF_FFFF {
-            if len == 0xFFFF_FFFF {
-                // walk to sequence delimiter (FFFE,E0DD)
-                while pos + 8 <= bytes.len() {
-                    let tg = u16le(bytes, pos); let te = u16le(bytes, pos + 2);
-                    let il = u32le(bytes, pos + 4) as usize; pos += 8;
-                    if tg == 0xFFFE && te == 0xE0DD { break; }
-                    if il != 0xFFFF_FFFF { pos = pos.saturating_add(il); if pos > bytes.len() { break; } }
-                }
-            } else { pos += len; }
+        if len == 0xFFFF_FFFF {
+            // the content of an undefined-length UN is implicit VR
+            pos = match skip_undefined(bytes, pos, implicit || &vr == b"UN") { Some(p) => p, None => break };
             continue;
         }
         if len > bytes.len().saturating_sub(pos) { break; } // subtract: pos+len wraps on wasm32
@@ -137,11 +157,13 @@ pub fn parse(bytes: &[u8]) -> Result<DicomFile, String> {
             (0x0008, 0x0008) => df.image_type = ascii(v).split('\\').map(|s| s.trim().to_string()).collect(),
             (0x0008, 0x103E) => df.series_desc = ascii(v),
             (0x0018, 0x0020) => df.scanning_seq = ascii(v),
+            (0x0018, 0x0024) => df.sequence_name = ascii(v),
             (0x0018, 0x0050) => df.slice_thickness = ds(v),
             (0x0018, 0x0080) => df.repetition_time = ds(v),
             (0x0018, 0x0082) => df.inversion_time = ds(v),
             (0x0018, 0x0086) => df.echo = ascii(v).parse().unwrap_or(0),
             (0x0018, 0x0087) => df.field_strength = ds(v),
+            (0x0018, 0x1030) => df.protocol = ascii(v),
             (0x0018, 0x1314) => df.flip_angle = ds(v),
             (0x0020, 0x000E) => df.series_uid = ascii(v),
             (0x0020, 0x0011) => df.series_number = ascii(v).parse().unwrap_or(0),
@@ -149,11 +171,16 @@ pub fn parse(bytes: &[u8]) -> Result<DicomFile, String> {
             (0x0020, 0x0013) => df.instance = ascii(v).parse().unwrap_or(0),
             (0x0020, 0x0032) => { let a = ds_multi(v); if a.len() == 3 { df.ipp = [a[0], a[1], a[2]]; } }
             (0x0020, 0x0037) => { let a = ds_multi(v); if a.len() == 6 { df.iop.copy_from_slice(&a); } }
+            (0x0028, 0x0008) => if ds(v) > 1.0 {
+                return Err("multi-frame DICOM is not supported: convert it to NIfTI with dcm2niix".into());
+            },
             (0x0028, 0x0010) => { if v.len() >= 2 { df.rows = u16le(v, 0) as usize; } }
             (0x0028, 0x0011) => { if v.len() >= 2 { df.cols = u16le(v, 0) as usize; } }
             (0x0028, 0x0030) => { let a = ds_multi(v); if a.len() == 2 { df.pixel_spacing = [a[0], a[1]]; } }
             (0x0028, 0x0100) => { if v.len() >= 2 { df.bits = u16le(v, 0); } }
             (0x0028, 0x0103) => { if v.len() >= 2 { df.pixel_rep = u16le(v, 0); } }
+            (0x0028, 0x1052) => intercept = ds(v),
+            (0x0028, 0x1053) => { let k = ds(v); if k != 0.0 { slope = k; } }
             (0x0029, 0x1010) | (0x0029, 0x1020) => csa.extend_from_slice(v),
             (0x7FE0, 0x0010) => {
                 let n = df.rows.saturating_mul(df.cols);
@@ -168,6 +195,7 @@ pub fn parse(bytes: &[u8]) -> Result<DicomFile, String> {
                 } else {
                     for i in 0..n { px.push(v[i] as f64); }
                 }
+                for p in &mut px { *p = *p * slope + intercept; }
                 df.pixels = px;
                 pos += len;
                 break; // pixel data is last
@@ -179,6 +207,11 @@ pub fn parse(bytes: &[u8]) -> Result<DicomFile, String> {
     if df.pixels.is_empty() { return Err("no pixel data".into()); }
     df.ascconv = parse_ascconv(&csa);
     Ok(df)
+}
+
+/// The transmitter's reference voltage, 0 if the header does not give it.
+pub fn reference_voltage(f: &DicomFile) -> f64 {
+    f.ascconv.get("sTXSPEC.asNucleusInfo[0].flReferenceAmplitude").and_then(|v| v.parse().ok()).unwrap_or(0.0)
 }
 
 /// Extract MP2RAGE sequence params from the ASCCONV protocol, in the units the
@@ -212,14 +245,24 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
-/// Infer the MP2RAGE role from image type / description (matches dicom_io.classify).
-pub fn classify(f: &DicomFile) -> String {
+/// Infer the MP2RAGE role from the header of a series with `nt` images at each slice
+/// position (matches dicom_io.classify). "B1 map?" is an image of a B1 scan that is not
+/// marked as a flip-angle map: its anatomical image, or the scanner's map from a SA2RAGE.
+pub fn classify(f: &DicomFile, nt: usize) -> String {
     let itype: Vec<String> = f.image_type.iter().map(|s| s.to_uppercase()).collect();
-    let desc = format!("{} {}", f.series_desc, f.scanning_seq).to_lowercase();
-    if itype.iter().any(|s| s == "FLIP ANGLE MAP") { return "B1 map".into(); }
-    if desc.contains("sa2rage") { return "SA2RAGE".into(); }
-    if itype.iter().any(|s| s == "UNI") { return "UNI".into(); }
-    if f.scanning_seq.contains("IR") && itype.iter().any(|s| s == "M") {
+    let is = |t: &str| itype.iter().any(|s| s == t);
+    let desc = f.series_desc.to_lowercase();
+    if is("FLIP ANGLE MAP") { return "B1 map".into(); }
+    if desc.contains("sa2rage") || f.protocol.to_lowercase().contains("sa2rage") {
+        let own_map = is("UNI") || (nt == 1 && desc.contains("b1") && !desc.contains("inv"));
+        return if own_map { "B1 map?" } else { "SA2RAGE" }.into();
+    }
+    let joined = desc.replace([' ', '_', '-'], "");
+    if joined.contains("b1map") || f.sequence_name.trim_start_matches('*').starts_with("tfl2d") {
+        return "B1 map?".into();
+    }
+    if is("UNI") { return "UNI".into(); }
+    if f.scanning_seq.contains("IR") && is("M") {
         if desc.contains("inv1") { return "INV1".into(); }
         if desc.contains("inv2") { return "INV2".into(); }
         return "INV2".into();
@@ -245,6 +288,13 @@ pub struct Series {
 pub fn assemble(files: Vec<DicomFile>) -> Result<Series, String> {
     if files.is_empty() { return Err("empty series".into()); }
     let f0 = &files[0];
+    let several = files.iter().any(|file| file.series_uid != f0.series_uid);
+    // The two SA2RAGE images can be two series. More than two images is no pair.
+    let pair = files.iter().all(|file| classify(file, 2) == "SA2RAGE");
+    let mixed = "Several DICOM series selected. Choose one series at a time, or select a folder with each series in its own subfolder.";
+    if several && !pair {
+        return Err(mixed.into());
+    }
     let (nx, ny) = (f0.cols, f0.rows);
     let row = [f0.iop[0], f0.iop[1], f0.iop[2]];
     let col = [f0.iop[3], f0.iop[4], f0.iop[5]];
@@ -259,16 +309,46 @@ pub fn assemble(files: Vec<DicomFile>) -> Result<Series, String> {
         groups.entry(key).or_default().push(f);
     }
     let nz = groups.len();
-    let mut nt = 0usize;
-    for g in groups.values() { nt = nt.max(g.len()); }
+    for grp in groups.values_mut() {
+        grp.sort_by(|a, b| a.echo.cmp(&b.echo).then(a.acquisition.cmp(&b.acquisition)).then(a.inversion_time.total_cmp(&b.inversion_time)).then(a.series_uid.cmp(&b.series_uid)).then(a.instance.cmp(&b.instance)));
+    }
+    let first_group = groups.values().next().unwrap();
+    let nt = first_group.len();
+    if several && nt != 2 {
+        return Err(mixed.into());
+    }
+    let rep = first_group[0].clone();
+    // A rectangular volume cannot represent a missing echo or an interior
+    // gap. Check before allocating so missing planes never become zeroes.
+    if groups.values().any(|group| group.len() != nt) {
+        return Err("Inconsistent DICOM frame count across slice positions".into());
+    }
+    let first = proj(&rep);
+    let last = proj(&groups.last_key_value().unwrap().1[0]);
+    let slice_sp = if nz > 1 {
+        (last - first) / (nz - 1) as f64
+    } else {
+        rep.slice_thickness.max(1.0)
+    };
+    // Rounding each coordinate to 0.01 mm can move a projection by
+    // sqrt(3) * 0.005 mm. The interpolated endpoints can err in the
+    // opposite direction. Cap the allowance for very thin slices.
+    let tolerance = 0.018_f64.min(0.05 * slice_sp);
+    for (k, group) in groups.values().enumerate() {
+        let expected = first + k as f64 * slice_sp;
+        for frame in group {
+            let offset = proj(frame) - expected;
+            if !offset.is_finite() || offset.abs() > tolerance {
+                return Err("DICOM slice positions are not uniformly spaced. Check for missing slices.".into());
+            }
+            if frame.cols != nx || frame.rows != ny || frame.pixels.len() != nx * ny {
+                return Err("Inconsistent DICOM slice dimensions".into());
+            }
+        }
+    }
     let mut data = vec![0f32; nx * ny * nz * nt];
-    let rep = groups.values().next().unwrap()[0].clone();
-    let mut ipp0 = rep.ipp;
-    let mut projs: Vec<f64> = Vec::new();
-    for (k, (_, grp)) in groups.iter_mut().enumerate() {
-        grp.sort_by(|a, b| a.echo.cmp(&b.echo).then(a.acquisition.cmp(&b.acquisition)).then(a.instance.cmp(&b.instance)));
-        if k == 0 { ipp0 = grp[0].ipp; }
-        projs.push(grp[0].ipp[0] * normal[0] + grp[0].ipp[1] * normal[1] + grp[0].ipp[2] * normal[2]);
+    let ipp0 = rep.ipp;
+    for (k, (_, grp)) in groups.iter().enumerate() {
         for (t, f) in grp.iter().enumerate() {
             let base = nx * ny * (k + nz * t);
             for j in 0..ny {
@@ -278,7 +358,6 @@ pub fn assemble(files: Vec<DicomFile>) -> Result<Series, String> {
             }
         }
     }
-    let slice_sp = if nz > 1 { (projs[nz - 1] - projs[0]) / (nz as f64 - 1.0) } else { rep.slice_thickness.max(1.0) };
     let cs = rep.pixel_spacing[1]; // column spacing (along row dir / i)
     let rs = rep.pixel_spacing[0]; // row spacing (along col dir / j)
     // LPS affine columns: i->row_cosines*cs, j->col_cosines*rs, k->normal*slice_sp
@@ -290,7 +369,7 @@ pub fn assemble(files: Vec<DicomFile>) -> Result<Series, String> {
     ];
     // LPS -> RAS: negate x and y rows
     for c in 0..4 { a[0][c] = -a[0][c]; a[1][c] = -a[1][c]; }
-    let role = classify(&rep);
+    let role = classify(&rep, nt);
     Ok(Series { data, nx, ny, nz, nt, affine: a, role, rep })
 }
 
@@ -325,20 +404,13 @@ fn parse_all(bytes: &[u8]) -> Result<Vec<Elem>, String> {
         } else {
             let l = u16le(bytes, pos) as usize; pos += 2; l
         };
-        if &vr == b"SQ" || len == 0xFFFF_FFFF {
-            // skip sequences (drop from the derived object)
-            if len == 0xFFFF_FFFF {
-                while pos + 8 <= bytes.len() {
-                    let tg = u16le(bytes, pos); let te = u16le(bytes, pos + 2);
-                    let il = u32le(bytes, pos + 4) as usize; pos += 8;
-                    if tg == 0xFFFE && te == 0xE0DD { break; }
-                    if il != 0xFFFF_FFFF { pos = pos.saturating_add(il); if pos > bytes.len() { break; } }
-                }
-            } else { pos += len; }
+        // sequences are dropped from the derived object
+        if len == 0xFFFF_FFFF {
+            pos = match skip_undefined(bytes, pos, &vr == b"UN") { Some(p) => p, None => break };
             continue;
         }
         if len > bytes.len().saturating_sub(pos) { break; } // subtract: pos+len wraps on wasm32
-        out.push(Elem { group, elem, vr, data: bytes[pos..pos + len].to_vec() });
+        if &vr != b"SQ" { out.push(Elem { group, elem, vr, data: bytes[pos..pos + len].to_vec() }); }
         pos += len;
     }
     Ok(out)
@@ -499,8 +571,8 @@ pub fn write_derived_series(sources: &[&[u8]], t1: &[f32], nx: usize, ny: usize,
     let mut parsed: Vec<(usize, f64)> = Vec::new();
     let mut normal = [0.0; 3];
     for (idx, &b) in sources.iter().enumerate() {
-        let f = parse(b)?;
-        if idx == 0 {
+        let Ok(f) = parse(b) else { continue }; // left out of the volume too
+        if parsed.is_empty() {
             let row = [f.iop[0], f.iop[1], f.iop[2]];
             let col = [f.iop[3], f.iop[4], f.iop[5]];
             normal = cross(row, col);
@@ -564,6 +636,159 @@ mod tests {
     }
     fn has(elems: &[Elem], g: u16, e: u16) -> bool {
         get_elem(elems, g, e).is_some()
+    }
+
+    #[test]
+    fn rejects_mixed_series_before_assembling_pixels() {
+        let first = DicomFile { series_uid: "1.2.3".into(), ..Default::default() };
+        let second = DicomFile { series_uid: "1.2.4".into(), ..Default::default() };
+        assert!(assemble(vec![first, second]).err().unwrap().contains("one series at a time"));
+    }
+
+    #[test]
+    fn accepts_a_sa2rage_in_two_series() {
+        let one = |z: f64, uid: &str, v: f64| DicomFile { series_uid: uid.into(), series_desc: "SA2RAGE".into(), pixels: vec![v], ..slice(z, 1) };
+        let files = vec![one(0., "1.2", 20.), one(0., "1.1", 10.), one(1., "1.1", 11.), one(1., "1.2", 21.)];
+        let series = assemble(files.clone()).unwrap();
+        assert_eq!((series.nz, series.nt, &series.data[..]), (2, 2, &[10., 11., 20., 21.][..]));
+        let more = [files, vec![one(0., "1.3", 0.), one(1., "1.3", 0.)]].concat();
+        assert!(assemble(more).err().unwrap().contains("one series at a time"));
+    }
+
+    #[test]
+    fn reads_the_reference_voltage() {
+        let text = b"### ASCCONV BEGIN ###\nsTXSPEC.asNucleusInfo[0].flReferenceAmplitude\t = \t221.5\n### ASCCONV END ###";
+        assert_eq!(reference_voltage(&DicomFile { ascconv: parse_ascconv(text), ..Default::default() }), 221.5);
+        assert_eq!(reference_voltage(&DicomFile::default()), 0.0);
+    }
+
+    #[test]
+    fn tells_a_sa2rage_from_a_b1_map() {
+        let role = |desc: &str, protocol: &str, itype: &str, seq: &str, nt| classify(&DicomFile {
+            series_desc: desc.into(), protocol: protocol.into(), sequence_name: seq.into(), scanning_seq: "GR\\IR".into(),
+            image_type: itype.split('\\').map(String::from).collect(), ..Default::default()
+        }, nt);
+        let m = "ORIGINAL\\PRIMARY\\M\\ND";
+        // the two images: one series, two series, and with only the protocol naming them
+        assert_eq!(role("sa2rage_UQ", "", m, "fl3d1", 2), "SA2RAGE");
+        assert_eq!(role("sa2rage_b1map", "", m, "fl3d1", 2), "SA2RAGE");
+        assert_eq!(role("SA2RAGE_3D_B1map_INV1", "SA2RAGE_3D_B1map", m, "*tfl3d1_16ns", 1), "SA2RAGE");
+        assert_eq!(role("InvContrast2", "SA2RAGE_3D_B1map", m, "*tfl3d1_16ns", 1), "SA2RAGE");
+        // the scanner's own map from them
+        assert_eq!(role("SA2RAGE_3D_B1map_UNI_Images", "", "DERIVED\\PRIMARY\\M\\ND\\UNI", "*tfl3d1_16ns", 1), "B1 map?");
+        for desc in ["B1_map", "B1_MAP", "B1map", "SA2RAGE_B1_map", "sa2rage_b1map"] {
+            assert_eq!(role(desc, "sa2rage_UQ", m, "fl3d1", 1), "B1 map?");
+            assert_eq!(role(desc, "", m, "fl3d1", 1), "B1 map?");
+        }
+        // a tfl scan's flip-angle map and its anatomical image
+        for (desc, seq) in [("b1map_tra", "tfl2d1_16"), ("B1-Map-Siemens", ""), ("renamed", "*tfl2d1_16")] {
+            assert_eq!(role(desc, "", "ORIGINAL\\PRIMARY\\FLIP ANGLE MAP\\ND", seq, 1), "B1 map");
+            assert_eq!(role(desc, "", m, seq, 1), "B1 map?");
+        }
+        // the MP2RAGE
+        assert_eq!(role("mp2rage_UNI_Images", "", "DERIVED\\PRIMARY\\M\\ND\\UNI", "*tfl3d1_16ns", 1), "UNI");
+        assert_eq!(role("mp2rage_INV1", "", m, "*tfl3d1_16ns", 1), "INV1");
+    }
+
+    fn slice(z: f64, echo: i32) -> DicomFile {
+        DicomFile {
+            rows: 1, cols: 1, pixels: vec![z], echo,
+            ipp: [0., 0., z], iop: [1., 0., 0., 0., 1., 0.],
+            pixel_spacing: [1., 1.], ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rejects_missing_interior_slice_and_incomplete_echo() {
+        let gap = vec![slice(3., 1), slice(0., 1), slice(1., 1)];
+        assert!(assemble(gap).err().unwrap().contains("uniformly spaced"));
+        let missing = vec![slice(0., 1), slice(0., 2), slice(1., 1)];
+        assert!(assemble(missing).err().unwrap().contains("frame count"));
+        let wrong_size = DicomFile { cols: 2, ..slice(1., 1) };
+        assert!(assemble(vec![slice(0., 1), wrong_size]).err().unwrap().contains("dimensions"));
+    }
+
+    #[test]
+    fn accepts_shuffled_echoes_with_rounded_positions() {
+        let files = [2., 0., 1.001].into_iter()
+            .flat_map(|z| [slice(z, 2), slice(z, 1)]).collect();
+        let series = assemble(files).unwrap();
+        assert_eq!((series.nz, series.nt), (3, 2));
+        assert_eq!(series.affine[2][2], 1.);
+        assert_eq!(series.data, [0., 1.001, 2., 0., 1.001, 2.]);
+    }
+
+    #[test]
+    fn accepts_oblique_positions_rounded_to_hundredths() {
+        // Orthonormal axes with slice normal (1, 1, 1) / sqrt(3).
+        let a = 1. / 2_f64.sqrt();
+        let b = 1. / 6_f64.sqrt();
+        let mut files: Vec<_> = (0..192).map(|k| {
+            let coord = 0.0049 + k as f64 / 3_f64.sqrt();
+            DicomFile {
+                ipp: [(coord * 100.).round() / 100.; 3],
+                iop: [a, -a, 0., b, b, -2. * b],
+                ..slice(0., 1)
+            }
+        }).collect();
+        assert_eq!(assemble(files.clone()).unwrap().nz, 192);
+        files.remove(96);
+        assert!(assemble(files).err().unwrap().contains("uniformly spaced"));
+    }
+
+    /// One 2 x 1 slice at height `z`; `extra` elements replace or join the usual ones.
+    fn file(z: i32, extra: Vec<Elem>) -> Vec<u8> {
+        let mut elems = vec![
+            el(0x0002, 0x0010, b"UI", b"1.2.840.10008.1.2.1\0"),
+            el(0x0020, 0x0032, b"DS", format!("0\\0\\{z} ").as_bytes()),
+            el(0x0020, 0x0037, b"DS", b"1\\0\\0\\0\\1\\0 "),
+            el(0x0028, 0x0010, b"US", &1u16.to_le_bytes()),
+            el(0x0028, 0x0011, b"US", &2u16.to_le_bytes()),
+            el(0x0028, 0x0100, b"US", &16u16.to_le_bytes()),
+            el(0x7FE0, 0x0010, b"OW", &[10, 0, 20, 0]),
+        ];
+        for x in extra { set_elem(&mut elems, x.group, x.elem, &x.vr, x.data); }
+        serialize(&elems)
+    }
+
+    #[test]
+    fn applies_the_rescale_slope_and_intercept() {
+        let b = file(0, vec![el(0x0028, 0x1052, b"DS", b"-5"), el(0x0028, 0x1053, b"DS", b"2 ")]);
+        assert_eq!(parse(&b).unwrap().pixels, [15., 35.]);
+        assert_eq!(parse(&file(0, vec![])).unwrap().pixels, [10., 20.]);
+    }
+
+    #[test]
+    fn refuses_multi_frame_files() {
+        assert!(parse(&file(0, vec![el(0x0028, 0x0008, b"IS", b"2 ")])).err().unwrap().contains("multi-frame"));
+        assert!(parse(&file(0, vec![el(0x0028, 0x0008, b"IS", b"1 ")])).is_ok());
+    }
+
+    #[test]
+    fn skips_sequences_and_items_of_undefined_length() {
+        const OPEN: [u8; 4] = [0xFF; 4];
+        const ITEM: [u8; 4] = [0xFE, 0xFF, 0x00, 0xE0];
+        const END: [u8; 16] = [0xFE, 0xFF, 0x0D, 0xE0, 0, 0, 0, 0, 0xFE, 0xFF, 0xDD, 0xE0, 0, 0, 0, 0];
+        let sq = [&[0x08, 0, 0x40, 0x11, b'S', b'Q', 0, 0][..], &OPEN, &ITEM, &OPEN].concat();
+        let text = [0x08, 0, 0x50, 0x11, b'U', b'I', 2, 0, b'1', 0];
+        // a sequence in a sequence, right after the file-meta group
+        let nested = [&sq[..], &text, &sq, &text, &END, &END].concat();
+        let mut b = file(0, vec![]);
+        let at = 132 + 12 + u32le(&b, 132 + 8) as usize;
+        b.splice(at..at, nested);
+        assert_eq!(parse(&b).unwrap().pixels, [10., 20.]);
+        assert!(parse_all(&b).unwrap().iter().any(|e| e.group == 0x7FE0));
+        b.truncate(at + sq.len());
+        assert!(parse(&b).is_err());
+    }
+
+    #[test]
+    fn writes_the_t1_series_from_a_folder_with_a_stray_file() {
+        let (low, high) = (file(0, vec![]), file(1, vec![]));
+        let out = write_derived_series(&[b"stray", &high, &low], &[1., 2., 3., 4.], 2, 1, 2, "7", true).unwrap();
+        let back: Vec<_> = out.iter().map(|b| parse(b).unwrap()).collect();
+        assert_eq!((back[0].ipp[2], &back[0].pixels[..]), (0., &[1., 2.][..]));
+        assert_eq!((back[1].ipp[2], &back[1].pixels[..]), (1., &[3., 4.][..]));
     }
 
     #[test]

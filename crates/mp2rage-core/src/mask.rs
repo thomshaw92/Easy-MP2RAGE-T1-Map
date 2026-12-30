@@ -1,6 +1,6 @@
 //! Brain mask + percentile, matching the Python `brain_mask` and `np.percentile`.
 
-use ndarray::Array3;
+use ndarray::{s, Array3};
 
 use crate::filt::{binary_closing, binary_fill_holes, count_around};
 
@@ -29,10 +29,14 @@ pub fn percentile(values: &[f64], q: f64) -> f64 {
 /// open to the outside (dark vessels, sinuses) where over 80% of the 15 x 15 x 15
 /// voxels around (over 2700 of 3375) are in the mask.
 pub fn brain_mask(vol: &Array3<f64>, frac: f64) -> Array3<bool> {
+    let vol = vol.mapv(|v| if v.is_nan() { 0.0 } else { v });
     let flat: Vec<f64> = vol.iter().copied().collect();
     let thr = frac * percentile(&flat, 99.5);
-    let m = vol.mapv(|x| x > thr);
-    let m = binary_closing(&m, 2);
+    // padded by 2 voxels for the closing: heads reach the edge of the volume
+    let (nx, ny, nz) = vol.dim();
+    let mut m = Array3::from_elem((nx + 4, ny + 4, nz + 4), false);
+    m.slice_mut(s![2..nx + 2, 2..ny + 2, 2..nz + 2]).assign(&vol.mapv(|x| x > thr));
+    let m = binary_closing(&m, 2).slice(s![2..nx + 2, 2..ny + 2, 2..nz + 2]).to_owned();
     let m = binary_fill_holes(&m);
     let around = count_around(&m, 7);
     Array3::from_shape_fn(m.dim(), |p| m[p] || around[p] > 2700)

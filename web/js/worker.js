@@ -64,6 +64,6 @@ self.onmessage = async (e) => {
     self.postMessage({ type: 'progress', stage: `WASM finished in ${out.ms.toFixed(0)} ms`, pct: 75 });
     self.postMessage(out, [out.t1.buffer, out.b1.buffer, out.uni_corr.buffer, out.t1_uncorr.buffer]);
   } catch (err) {
-    self.postMessage({ type: 'error', message: String(err && err.stack ? err.stack : err) });
+    self.postMessage({ type: 'error', message: String(err?.message || err) });
   }
 };
